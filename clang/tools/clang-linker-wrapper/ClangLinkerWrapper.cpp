@@ -55,6 +55,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
+#include "llvm/TargetParser/RISCVISAInfo.h"
 #include <optional>
 
 using namespace llvm;
@@ -668,6 +669,7 @@ Expected<StringRef> linkDevice(ArrayRef<StringRef> InputFiles,
   case Triple::spirv64:
   case Triple::systemz:
   case Triple::loongarch64:
+  case Triple::riscv64:
     return generic::clang(InputFiles, Args, ActiveOffloadKindMask);
   default:
     return createStringError(Triple.getArchName() +
@@ -725,7 +727,8 @@ Expected<StringRef> writeOffloadFile(const OffloadFile &File) {
 
 // Compile the module to an object file using the appropriate target machine for
 // the host triple.
-Expected<StringRef> compileModule(Module &M, OffloadKind Kind) {
+Expected<StringRef> compileModule(Module &M, OffloadKind Kind,
+                                  const ArgList &Args) {
   llvm::TimeTraceScope TimeScope("Compile module");
   std::string Msg;
   const Target *T = TargetRegistry::lookupTarget(M.getTargetTriple(), Msg);
@@ -735,7 +738,18 @@ Expected<StringRef> compileModule(Module &M, OffloadKind Kind) {
   auto Options = codegen::getTargetOptions(M.getContext().getLibraryOptions(),
                                            M.getTargetTriple());
   StringRef CPU = "";
-  StringRef Features = "";
+  std::string Features;
+  if (M.getTargetTriple().isRISCV64()) {
+    // A hard-float ABI also requires its floating-point ISA extensions.
+    if (const Arg *A = Args.getLastArg(OPT_host_march_EQ)) {
+      auto ISA =
+          RISCVISAInfo::parseArchString(A->getValue(),
+                                        /*EnableExperimentalExtension=*/true);
+      if (!ISA)
+        return ISA.takeError();
+      Features = llvm::join((*ISA)->toFeatures(), ",");
+    }
+  }
   std::unique_ptr<TargetMachine> TM(
       T->createTargetMachine(M.getTargetTriple(), CPU, Features, Options,
                              Reloc::PIC_, M.getCodeModel()));
@@ -787,6 +801,10 @@ wrapDeviceImagesVerbose(ArrayRef<std::unique_ptr<MemoryBuffer>> Buffers,
       "-o",
       *BitcodeOrErr,
   };
+  if (Triple.isRISCV64())
+    if (const Arg *A = Args.getLastArg(OPT_host_abi_EQ))
+      WrapperArgs.push_back(
+          Args.MakeArgString(Twine("--target-abi=") + A->getValue()));
   if ((Kind == OFK_OpenMP || Kind == OFK_OpenACC || Kind == OFK_SYCL) &&
       Args.hasArg(OPT_relocatable))
     WrapperArgs.push_back("--relocatable");
@@ -807,7 +825,7 @@ wrapDeviceImagesVerbose(ArrayRef<std::unique_ptr<MemoryBuffer>> Buffers,
   if (!ObjectOrErr)
     return ObjectOrErr.takeError();
 
-  const StringRef ClangArgs[] = {
+  SmallVector<StringRef> ClangArgs = {
       *ClangPath,
       "--no-default-config",
       Args.MakeArgString("--target=" + Triple.getTriple()),
@@ -817,6 +835,12 @@ wrapDeviceImagesVerbose(ArrayRef<std::unique_ptr<MemoryBuffer>> Buffers,
       *ObjectOrErr,
       *BitcodeOrErr,
   };
+  if (Triple.isRISCV64()) {
+    if (const Arg *A = Args.getLastArg(OPT_host_march_EQ))
+      ClangArgs.push_back(Args.MakeArgString(Twine("-march=") + A->getValue()));
+    if (const Arg *A = Args.getLastArg(OPT_host_abi_EQ))
+      ClangArgs.push_back(Args.MakeArgString(Twine("-mabi=") + A->getValue()));
+  }
   if (Error Err = executeCommands(*ClangPath, ClangArgs))
     return std::move(Err);
 
@@ -844,6 +868,12 @@ wrapDeviceImages(ArrayRef<std::unique_ptr<MemoryBuffer>> Buffers,
   Triple TheTriple(
       Args.getLastArgValue(OPT_host_triple_EQ, sys::getDefaultTargetTriple()));
   M.setTargetTriple(TheTriple);
+  // The RISC-V ELF streamer reads the ABI from module metadata. The
+  // architecture alone cannot distinguish soft and hard-float objects.
+  if (TheTriple.isRISCV64())
+    if (const Arg *A = Args.getLastArg(OPT_host_abi_EQ))
+      M.addModuleFlag(Module::Error, "target-abi",
+                      MDString::get(Context, A->getValue()));
   M.setDataLayout(TheTriple.computeDataLayout());
 
   switch (Kind) {
@@ -899,7 +929,7 @@ wrapDeviceImages(ArrayRef<std::unique_ptr<MemoryBuffer>> Buffers,
     WriteBitcodeToFile(M, OS);
   }
 
-  auto FileOrErr = compileModule(M, Kind);
+  auto FileOrErr = compileModule(M, Kind, Args);
   if (!FileOrErr)
     return FileOrErr.takeError();
   return *FileOrErr;

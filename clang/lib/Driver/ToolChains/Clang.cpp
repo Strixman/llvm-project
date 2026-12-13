@@ -10142,9 +10142,19 @@ void LinkerWrapper::ConstructJob(Compilation &C, const JobAction &JA,
   if (const llvm::Triple *AuxTriple = getToolChain().getAuxTriple())
     CmdArgs.push_back(
         Args.MakeArgString("--host-triple=" + AuxTriple->getTriple()));
-  else
+  else {
     CmdArgs.push_back(Args.MakeArgString("--host-triple=" +
                                          getToolChain().getTripleString()));
+    // The registration object is linked with the host objects, even when
+    // the device has the same triple but a different floating-point ABI.
+    const llvm::Triple &Host = getToolChain().getTriple();
+    if (Host.isRISCV64()) {
+      CmdArgs.push_back(Args.MakeArgString("--host-march=" +
+                                           riscv::getRISCVArch(Args, Host)));
+      CmdArgs.push_back(
+          Args.MakeArgString("--host-abi=" + riscv::getRISCVABI(Args, Host)));
+    }
+  }
 
   if (Args.hasArg(options::OPT_v) && !SuppressHIPNoRDCVerbose)
     CmdArgs.push_back("--wrapper-verbose");

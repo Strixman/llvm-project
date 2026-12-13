@@ -1605,8 +1605,15 @@ void clang::InitializePreprocessor(Preprocessor &PP,
   if (InitOpts.UsePredefines) {
     // FIXME: This will create multiple definitions for most of the predefined
     // macros. This is not the right way to handle this.
-    if ((LangOpts.CUDA || LangOpts.isTargetDevice()) && PP.getAuxTargetInfo())
-      InitializePredefinedMacros(*PP.getAuxTargetInfo(), LangOpts, FEOpts,
+    const TargetInfo *Aux = PP.getAuxTargetInfo();
+    // For native RISC-V OpenMP offload the auxiliary triple has no ABI
+    // information. Its default soft-float macro would survive alongside
+    // the device's hard-float macro. Use only the device predefines here.
+    bool NativeRISCV = LangOpts.OpenMPIsTargetDevice && Aux &&
+                       Aux->getTriple().isRISCV64() &&
+                       PP.getTargetInfo().getTriple().isRISCV64();
+    if ((LangOpts.CUDA || LangOpts.isTargetDevice()) && Aux && !NativeRISCV)
+      InitializePredefinedMacros(*Aux, LangOpts, FEOpts,
                                  PP.getPreprocessorOpts(), CodeGenOpts,
                                  Builder);
 
