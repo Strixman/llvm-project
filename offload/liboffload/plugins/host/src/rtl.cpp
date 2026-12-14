@@ -185,11 +185,17 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     auto Elf = static_cast<GenELF64DeviceImageTy *>(Image);
     // Wait for launches still using the image, but never on a thread of a
     // group: its own region may be one of them.
-    if (Root && !Root->unloadImage(Elf->Serial))
+    if (Root && !Root->unloadImage(Elf->Serial)) {
+      // exit() inside a group region: the region still holds the image and
+      // the process is ending. Leave the image mapped and report nothing; an
+      // error here would reach state the exit handlers already destroyed.
+      if (GroupRoot::processExiting())
+        return Plugin::success();
       return Plugin::error(ErrorCode::BACKEND_FAILURE,
                            "CPU group '%s': an image in use cannot be "
                            "unloaded from a thread of a CPU group",
                            Group->Name.c_str());
+    }
     int Rc = Elf->getHandle() ? dlclose(Elf->getHandle()) : 0;
     const char *Msg = Rc ? dlerror() : nullptr;
     Plugin.free(Elf);

@@ -119,6 +119,9 @@ public:
   /// any lock is touched.
   static void enterForkChild();
   static bool inForkChild();
+  /// True once exit handlers have started to run, for any image registered
+  /// with a root.
+  static bool processExiting();
 
   /// The device number for Uid, checked: in range, not the initial device
   /// (libomp's forwarding copy of the lookup can answer that), and mapping

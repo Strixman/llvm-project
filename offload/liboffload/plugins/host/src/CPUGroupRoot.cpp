@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <sched.h>
@@ -20,6 +21,11 @@ using namespace llvm::offload::plugin::cpugroups;
 
 namespace {
 std::atomic<bool> ForkChild{false};
+std::atomic<bool> ProcessExiting{false};
+
+void markProcessExiting() {
+  ProcessExiting.store(true, std::memory_order_relaxed);
+}
 
 void cpuRelax() {
 #if defined(__x86_64__) || defined(__i386__)
@@ -97,6 +103,9 @@ void GroupRoot::enterForkChild() {
 bool GroupRoot::inForkChild() {
   return ForkChild.load(std::memory_order_relaxed);
 }
+bool GroupRoot::processExiting() {
+  return ProcessExiting.load(std::memory_order_relaxed);
+}
 
 GroupRoot::GroupRoot(const CPUGroup &Group, std::string Uid, RootOps Ops)
     : Group(Group), Uid(std::move(Uid)), Ops(std::move(Ops)) {
@@ -147,6 +156,10 @@ void GroupRoot::fail(std::string Msg) {
 uint64_t GroupRoot::registerImage() {
   if (inForkChild() || !SyncFailure.empty())
     return 0;
+  // Exit handlers run in reverse order of registration. Registered after the
+  // image's own unregistration handler, this one runs before it, so unloading
+  // at exit knows the process is ending.
+  std::atexit(markProcessExiting);
   pthread_mutex_lock(&Lock);
   uint64_t Image = ++NextImage;
   Images.try_emplace(Image);

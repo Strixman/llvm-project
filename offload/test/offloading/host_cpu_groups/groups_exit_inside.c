@@ -1,10 +1,13 @@
 // REQUIRES: host || riscv64-unknown-linux-gnu
 // REQUIRES: host-at-least-4-cpus
-// RUN: %libomptarget-compile-run-and-check-generic
+// RUN: %libomptarget-compile-generic
+// RUN: %libomptarget-run-generic 2>&1 \
+// RUN:   | %fcheck-generic --implicit-check-not=error
 
 // exit() called inside a group region, on the root or on a worker, ends the
 // process with that status without hanging: shutdown neither joins a root
-// nor waits for a region from a thread of a group.
+// nor waits for a region from a thread of a group. Unloading the image the
+// region still holds is skipped silently at exit, with no error.
 
 // CHECK: root: exit status 3
 // CHECK: worker: exit status 3
