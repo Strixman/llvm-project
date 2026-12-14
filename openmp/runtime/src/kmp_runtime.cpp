@@ -5822,7 +5822,9 @@ void __kmp_free_team(kmp_root_t *root, kmp_team_t *team, kmp_info_t *master) {
             break;
           }
 #endif
-          // first check if thread is sleeping
+          // A worker can go to sleep after the first poll. Recheck its
+          // sleep location and flag type even when KMP_CPU_PAUSE is empty.
+          KMP_MB();
           if (th->th.th_sleep_loc)
             __kmp_null_resume_wrapper(th);
           KMP_CPU_PAUSE();
