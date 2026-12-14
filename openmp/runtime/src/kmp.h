@@ -3919,6 +3919,19 @@ static inline void __kmp_assign_root_init_mask() {
 }
 #if KMP_CPU_DOMAINS_SUPPORTED
 extern int __kmp_cpu_domains_active;
+
+// The calling thread if it runs in a CPU domain (a CPU-group device region),
+// otherwise nullptr. Costs one load when no domain exists.
+static inline kmp_info_t *__kmp_cpu_domain_thread() {
+  if (!TCR_4(__kmp_cpu_domains_active))
+    return nullptr;
+  int gtid = __kmp_get_gtid();
+  if (gtid < 0)
+    return nullptr;
+  kmp_info_t *th = __kmp_threads[gtid];
+  return th && th->th.th_domain ? th : nullptr;
+}
+
 extern void __kmp_cpu_domain_save_initial_mask(const kmp_affin_mask_t *mask);
 extern void __kmp_cpu_domain_retire(struct kmp_cpu_domain *d);
 extern bool __kmp_cpu_domain_begin_pause(void);
@@ -3931,12 +3944,16 @@ extern void __kmp_cpu_domain_select_init_mask(struct kmp_cpu_domain *d,
                                               int gtid, int isa_root,
                                               int *place,
                                               kmp_affin_mask_t **mask);
-extern bool __kmp_cpu_domain_has_places(struct kmp_cpu_domain *d);
+extern const kmp_affinity_t *__kmp_cpu_domain_places(struct kmp_cpu_domain *d);
+extern void __kmp_affinity_build_domain_places(kmp_affinity_t &places,
+                                               kmp_affin_mask_t *mask,
+                                               int num_cpus, bool admitted);
 extern void __kmp_cpu_domain_get_places(struct kmp_cpu_domain *d, int *first,
                                         int *last);
 extern int __kmp_cpu_domain_num_procs(kmp_info_t *th);
 extern int __kmp_cpu_domain_device_num(kmp_info_t *th);
-extern bool __kmp_cpu_domain_place_view(kmp_info_t *th, int *base, int *count);
+extern int __kmp_cpu_domain_place_procs(kmp_info_t *th, int place, int *ids,
+                                        int capacity);
 extern int __kmp_cpu_domain_partition(kmp_info_t *th, int *nums,
                                       kmp_int64 *nums64);
 extern bool __kmp_cpu_domain_owns_nested_nth(const kmp_nested_nthreads_t *l);

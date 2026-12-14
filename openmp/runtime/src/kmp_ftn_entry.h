@@ -870,20 +870,6 @@ int FTN_STDCALL FTN_GET_NUM_KNOWN_THREADS(void) {
 #endif
 }
 
-#if KMP_CPU_DOMAINS_SUPPORTED && !defined(KMP_STUB)
-// The calling thread if it runs in a CPU domain (a CPU-group device region),
-// otherwise nullptr. Costs one load when no domain exists.
-static inline kmp_info_t *__kmp_ftn_domain_thread() {
-  if (!TCR_4(__kmp_cpu_domains_active))
-    return nullptr;
-  int gtid = __kmp_get_gtid();
-  if (gtid < 0)
-    return nullptr;
-  kmp_info_t *th = __kmp_threads[gtid];
-  return th->th.th_domain ? th : nullptr;
-}
-#endif
-
 int FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_NUM_PROCS)(void) {
 #ifdef KMP_STUB
   return 1;
@@ -903,7 +889,7 @@ int FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_NUM_PROCS)(void) {
 #endif
 #if KMP_CPU_DOMAINS_SUPPORTED
   // Inside a CPU-group device region: the device's processors.
-  if (kmp_info_t *th = __kmp_ftn_domain_thread())
+  if (kmp_info_t *th = __kmp_cpu_domain_thread())
     return __kmp_cpu_domain_num_procs(th);
 #endif
   return __kmp_avail_proc;
@@ -1139,10 +1125,8 @@ int FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_NUM_PLACES)(void) {
 #if KMP_CPU_DOMAINS_SUPPORTED
   // Inside a CPU-group device region, place queries see only the device's
   // places, numbered from 0.
-  int base, count;
-  if (kmp_info_t *th = __kmp_ftn_domain_thread())
-    if (__kmp_cpu_domain_place_view(th, &base, &count))
-      return count;
+  if (kmp_info_t *th = __kmp_cpu_domain_thread())
+    return __kmp_cpu_domain_places(th->th.th_domain)->num_masks;
 #endif
   return __kmp_affinity.num_masks;
 #endif
@@ -1168,15 +1152,8 @@ int FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_PLACE_NUM_PROCS)(int place_num) {
     }
   }
 #if KMP_CPU_DOMAINS_SUPPORTED
-  {
-    int base, count;
-    kmp_info_t *th = __kmp_ftn_domain_thread();
-    if (th && __kmp_cpu_domain_place_view(th, &base, &count)) {
-      if (place_num < 0 || place_num >= count)
-        return 0;
-      place_num += base;
-    }
-  }
+  if (kmp_info_t *th = __kmp_cpu_domain_thread())
+    return __kmp_cpu_domain_place_procs(th, place_num, nullptr, 0);
 #endif
   if (place_num < 0 || place_num >= (int)__kmp_affinity.num_masks)
     return 0;
@@ -1217,14 +1194,9 @@ void FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_PLACE_PROC_IDS)(int place_num,
     }
   }
 #if KMP_CPU_DOMAINS_SUPPORTED
-  {
-    int base, count;
-    kmp_info_t *th = __kmp_ftn_domain_thread();
-    if (th && __kmp_cpu_domain_place_view(th, &base, &count)) {
-      if (place_num < 0 || place_num >= count)
-        return;
-      place_num += base;
-    }
+  if (kmp_info_t *th = __kmp_cpu_domain_thread()) {
+    __kmp_cpu_domain_place_procs(th, place_num, ids, INT_MAX);
+    return;
   }
 #endif
   if (place_num < 0 || place_num >= (int)__kmp_affinity.num_masks)
@@ -1275,14 +1247,6 @@ int FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_PLACE_NUM)(void) {
   }
   if (thread->th.th_current_place < 0)
     return -1;
-#if KMP_CPU_DOMAINS_SUPPORTED
-  {
-    int base, count;
-    if (thread->th.th_domain &&
-        __kmp_cpu_domain_place_view(thread, &base, &count))
-      return thread->th.th_current_place - base;
-  }
-#endif
   return thread->th.th_current_place;
 #endif
 }
@@ -1465,7 +1429,7 @@ int FTN_STDCALL KMP_EXPAND_NAME(FTN_IS_INITIAL_DEVICE)(void) {
 #if KMP_CPU_DOMAINS_SUPPORTED && !defined(KMP_STUB)
   // Inside a CPU-group device region, reached through a call the compiler
   // could not resolve to the device variant (a function pointer).
-  if (__kmp_ftn_domain_thread())
+  if (__kmp_cpu_domain_thread())
     return 0;
 #endif
   return 1; // This is the host
@@ -1832,7 +1796,7 @@ int FTN_STDCALL FTN_GET_DEVICE_NUM(void) KMP_WEAK_ATTRIBUTE_EXTERNAL;
 int FTN_STDCALL FTN_GET_DEVICE_NUM(void) {
 #if KMP_CPU_DOMAINS_SUPPORTED && !defined(KMP_STUB)
   // Inside a CPU-group device region: that device's number.
-  if (kmp_info_t *th = __kmp_ftn_domain_thread())
+  if (kmp_info_t *th = __kmp_cpu_domain_thread())
     return __kmp_cpu_domain_device_num(th);
 #endif
   return KMP_EXPAND_NAME(FTN_GET_INITIAL_DEVICE)();

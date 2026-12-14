@@ -4900,7 +4900,8 @@ static void __kmp_initialize_team(kmp_team_t *team, int new_nproc,
 
 #if KMP_AFFINITY_SUPPORTED
 static inline void __kmp_set_thread_place(kmp_team_t *team, kmp_info_t *th,
-                                          int first, int last, int newp) {
+                                          int first, int last, int newp,
+                                          const kmp_affinity_t *places) {
   th->th.th_first_place = first;
   th->th.th_last_place = last;
   th->th.th_new_place = newp;
@@ -4908,8 +4909,8 @@ static inline void __kmp_set_thread_place(kmp_team_t *team, kmp_info_t *th,
     if (__kmp_display_affinity && team->t.t_display_affinity != 1)
       team->t.t_display_affinity = 1;
     // Copy topology information associated with the new place
-    th->th.th_topology_ids = __kmp_affinity.ids[th->th.th_new_place];
-    th->th.th_topology_attrs = __kmp_affinity.attrs[th->th.th_new_place];
+    th->th.th_topology_ids = places->ids[newp];
+    th->th.th_topology_attrs = places->attrs[newp];
   }
 }
 
@@ -4924,11 +4925,11 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
   // Copy the primary thread's place partition to the team struct
   kmp_info_t *master_th = team->t.t_threads[0];
   KMP_DEBUG_ASSERT(master_th != NULL);
+  const kmp_affinity_t *places = &__kmp_affinity;
 #if KMP_CPU_DOMAINS_SUPPORTED
-  // A CPU domain that is not a contiguous run of places has no partition to
-  // bind to: every thread stays on its domain mask.
-  if (master_th->th.th_domain != nullptr &&
-      !__kmp_cpu_domain_has_places(master_th->th.th_domain)) {
+  if (master_th->th.th_domain)
+    places = __kmp_cpu_domain_places(master_th->th.th_domain);
+  if (master_th->th.th_domain && !places->num_masks) {
     for (int f = 0; f < team->t.t_nproc; ++f) {
       kmp_info_t *th = team->t.t_threads[f];
       th->th.th_new_place = th->th.th_current_place;
@@ -4936,11 +4937,11 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
     return;
   }
 #endif
+  int num_masks = places->num_masks;
   kmp_proc_bind_t proc_bind = team->t.t_proc_bind;
   int first_place = master_th->th.th_first_place;
   int last_place = master_th->th.th_last_place;
   int masters_place = master_th->th.th_current_place;
-  int num_masks = __kmp_affinity.num_masks;
   team->t.t_first_place = first_place;
   team->t.t_last_place = last_place;
 
@@ -4963,7 +4964,8 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
     for (f = 1; f < n_th; f++) {
       kmp_info_t *th = team->t.t_threads[f];
       KMP_DEBUG_ASSERT(th != NULL);
-      __kmp_set_thread_place(team, th, first_place, last_place, masters_place);
+      __kmp_set_thread_place(team, th, first_place, last_place, masters_place,
+                             places);
 
       KA_TRACE(100, ("__kmp_partition_places: primary: T#%d(%d:%d) place %d "
                      "partition = [%d,%d]\n",
@@ -4994,7 +4996,8 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
         } else {
           place++;
         }
-        __kmp_set_thread_place(team, th, first_place, last_place, place);
+        __kmp_set_thread_place(team, th, first_place, last_place, place,
+                               places);
 
         KA_TRACE(100, ("__kmp_partition_places: close: T#%d(%d:%d) place %d "
                        "partition = [%d,%d]\n",
@@ -5013,7 +5016,8 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
         kmp_info_t *th = team->t.t_threads[f];
         KMP_DEBUG_ASSERT(th != NULL);
 
-        __kmp_set_thread_place(team, th, first_place, last_place, place);
+        __kmp_set_thread_place(team, th, first_place, last_place, place,
+                               places);
         s_count++;
 
         if ((s_count == S) && rem && (gap_ct == gap)) {
@@ -5065,7 +5069,13 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
     if (n_th <= n_places) {
       int place = -1;
 
-      if (n_places != num_masks) {
+      // A nested primary can start in the middle of the local list. Use
+      // the partition walk so its subpartitions wrap at the domain boundary.
+      bool walk = n_places != num_masks;
+#if KMP_CPU_DOMAINS_SUPPORTED
+      walk |= master_th->th.th_domain && masters_place != 0;
+#endif
+      if (walk) {
         int S = n_places / n_th;
         int s_count, rem, gap, gap_ct;
 
@@ -5103,7 +5113,7 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
             rem--;
             gap_ct = 0;
           }
-          __kmp_set_thread_place(team, th, fplace, place, nplace);
+          __kmp_set_thread_place(team, th, fplace, place, nplace, places);
           gap_ct++;
 
           if (place == last_place) {
@@ -5169,7 +5179,7 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
             KMP_DEBUG_ASSERT(last_place >= first_place);
             th = team->t.t_threads[f];
             KMP_DEBUG_ASSERT(th);
-            __kmp_set_thread_place(team, th, first, last, place);
+            __kmp_set_thread_place(team, th, first, last, place, places);
             KA_TRACE(100,
                      ("__kmp_partition_places: spread: T#%d(%d:%d) place %d "
                       "partition = [%d,%d], spacing = %.4f\n",
@@ -5195,7 +5205,7 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
         kmp_info_t *th = team->t.t_threads[f];
         KMP_DEBUG_ASSERT(th != NULL);
 
-        __kmp_set_thread_place(team, th, place, place, place);
+        __kmp_set_thread_place(team, th, place, place, place, places);
         s_count++;
 
         if ((s_count == S) && rem && (gap_ct == gap)) {

@@ -31,10 +31,8 @@ struct kmp_cpu_domain {
   kmp_affin_mask_t *root_mask; // the root's binding right after entry
   int num_cpus; // number of CPUs in mask
   int device_num; // OpenMP device number
-  // The places of the global place list that lie inside the domain, if they
-  // form a contiguous run that covers every CPU of the domain; else -1.
-  int first_place;
-  int last_place;
+  // Immutable while workers are pooled, including across root retirement.
+  kmp_affinity_t places;
   // The root's initial-task state right after entry. Every target region
   // starts from it, so one region's changes never reach the next.
   kmp_internal_control_t initial_icvs;
@@ -167,20 +165,13 @@ static int __kmp_cpu_domain_env_int(const char *name, int device_num) {
   return (int)v;
 }
 
-bool __kmp_cpu_domain_has_places(kmp_cpu_domain *d) {
-  return d->first_place >= 0;
+const kmp_affinity_t *__kmp_cpu_domain_places(kmp_cpu_domain *d) {
+  return &d->places;
 }
 
 void __kmp_cpu_domain_get_places(kmp_cpu_domain *d, int *first, int *last) {
-  if (d->first_place >= 0) {
-    *first = d->first_place;
-    *last = d->last_place;
-  } else {
-    // No usable places: keep the default partition. __kmp_partition_places
-    // never binds threads of such a domain to a place.
-    *first = 0;
-    *last = __kmp_affinity.num_masks - 1;
-  }
+  *first = 0;
+  *last = (int)d->places.num_masks - 1;
 }
 
 int __kmp_cpu_domain_num_procs(kmp_info_t *th) {
@@ -191,40 +182,45 @@ int __kmp_cpu_domain_device_num(kmp_info_t *th) {
   return th->th.th_domain ? th->th.th_domain->device_num : -1;
 }
 
-// The calling thread's place partition, numbered from the domain's first
-// place, written to nums or nums64 if not null. A partition may wrap from the
-// domain's last place to its first. Returns the number of places.
+// A partition may wrap from the last local place back to zero.
 int __kmp_cpu_domain_partition(kmp_info_t *th, int *nums, kmp_int64 *nums64) {
-  kmp_cpu_domain *d = th->th.th_domain;
+  int count = th->th.th_domain->places.num_masks;
   int first = th->th.th_first_place, last = th->th.th_last_place;
-  if (d == nullptr || d->first_place < 0 || first < d->first_place ||
-      first > d->last_place || last < d->first_place || last > d->last_place)
+  if (first < 0 || first >= count || last < 0 || last >= count)
     return 0;
   int n = 0;
-  for (int p = first;; p = (p == d->last_place) ? d->first_place : p + 1) {
+  for (int p = first;; p = (p + 1) % count) {
     if (nums)
-      nums[n] = p - d->first_place;
+      nums[n] = p;
     if (nums64)
-      nums64[n] = p - d->first_place;
+      nums64[n] = p;
     ++n;
     if (p == last)
-      break;
+      return n;
   }
-  return n;
 }
 
-bool __kmp_cpu_domain_place_view(kmp_info_t *th, int *base, int *count) {
-  kmp_cpu_domain *d = th->th.th_domain;
-  if (d == nullptr)
-    return false;
-  if (d->first_place >= 0) {
-    *base = d->first_place;
-    *count = d->last_place - d->first_place + 1;
-  } else {
-    *base = 0;
-    *count = 0;
+// Place masks were checked at entry and can include admitted CPUs outside
+// the host topology. Filtering these through the host mask would hide them.
+int __kmp_cpu_domain_place_procs(kmp_info_t *th, int place, int *ids,
+                                 int capacity) {
+  const kmp_affinity_t &places = th->th.th_domain->places;
+  if (place < 0 || (unsigned)place >= places.num_masks)
+    return 0;
+  kmp_affin_mask_t *mask = KMP_CPU_INDEX(places.masks, place);
+  int cpu, n = 0;
+  KMP_CPU_SET_ITERATE(cpu, mask) {
+    if (KMP_CPU_ISSET(cpu, mask))
+      ++n;
   }
-  return true;
+  if (ids && n <= capacity) {
+    int i = 0;
+    KMP_CPU_SET_ITERATE(cpu, mask) {
+      if (KMP_CPU_ISSET(cpu, mask))
+        ids[i++] = cpu;
+    }
+  }
+  return n;
 }
 
 void __kmp_cpu_domain_select_init_mask(kmp_cpu_domain *d, int gtid,
@@ -235,13 +231,13 @@ void __kmp_cpu_domain_select_init_mask(kmp_cpu_domain *d, int gtid,
   const kmp_affinity_t *affinity = &__kmp_affinity;
   *place = KMP_PLACE_ALL;
   *mask = d->mask;
-  if (d->first_place < 0)
+  if (!d->places.num_masks)
     return; // no places: the domain mask only
   bool by_place;
   if (KMP_AFFINITY_NON_PROC_BIND) {
     if (affinity->type == affinity_none ||
         affinity->type == affinity_balanced) {
-      *place = d->first_place; // the first place, with the whole domain mask
+      *place = 0; // the first place, with the whole domain mask
       return;
     }
     by_place = true;
@@ -253,10 +249,10 @@ void __kmp_cpu_domain_select_init_mask(kmp_cpu_domain *d, int gtid,
     // Threads take the domain's places by team position; the root is thread
     // 0 and starts on the domain's first place.
     kmp_info_t *th = __kmp_threads[gtid];
-    int n = d->last_place - d->first_place + 1;
+    int n = d->places.num_masks;
     int tid = isa_root ? 0 : th->th.th_info.ds.ds_tid;
-    *place = d->first_place + (tid + affinity->offset) % n;
-    *mask = KMP_CPU_INDEX(affinity->masks, *place);
+    *place = (tid + affinity->offset) % n;
+    *mask = KMP_CPU_INDEX(d->places.masks, *place);
   }
 }
 
@@ -285,6 +281,12 @@ void __kmp_cpu_domain_cleanup(void) {
     kmp_cpu_domain *next = d->next;
     KMP_CPU_FREE(d->mask);
     KMP_CPU_FREE(d->root_mask);
+    if (d->places.masks)
+      KMP_CPU_FREE_ARRAY(d->places.masks, d->places.num_masks);
+    if (d->places.ids)
+      __kmp_free(d->places.ids);
+    if (d->places.attrs)
+      __kmp_free(d->places.attrs);
     KMP_INTERNAL_FREE(d->nested_nth.nth);
     __kmp_free(d);
     d = next;
@@ -295,49 +297,6 @@ void __kmp_cpu_domain_cleanup(void) {
   }
 }
 
-// Find the contiguous run of places that lies inside mask and covers it.
-static void __kmp_cpu_domain_find_places(kmp_affin_mask_t *mask, int *first,
-                                         int *last) {
-  *first = *last = -1;
-  int num_masks = (int)__kmp_affinity.num_masks;
-  if (num_masks <= 0 || __kmp_affinity.masks == nullptr)
-    return;
-  kmp_affin_mask_t *covered;
-  KMP_CPU_ALLOC(covered);
-  KMP_CPU_ZERO(covered);
-  int f = -1, l = -1;
-  bool contiguous = true;
-  for (int p = 0; p < num_masks; ++p) {
-    kmp_affin_mask_t *pm = KMP_CPU_INDEX(__kmp_affinity.masks, p);
-    bool any = false, inside = true;
-    int c;
-    KMP_CPU_SET_ITERATE(c, pm) {
-      if (!KMP_CPU_ISSET(c, pm))
-        continue;
-      any = true;
-      if (!KMP_CPU_ISSET(c, mask)) {
-        inside = false;
-        break;
-      }
-    }
-    if (!any || !inside)
-      continue;
-    if (f < 0)
-      f = p;
-    else if (p != l + 1)
-      contiguous = false;
-    l = p;
-    covered->bitwise_or(pm);
-  }
-  if (f >= 0 && contiguous && covered->is_equal(mask)) {
-    *first = f;
-    *last = l;
-  }
-  KMP_CPU_FREE(covered);
-}
-
-// Bind the calling thread to mask and check that the kernel applied exactly
-// that set; a cpuset can silently shrink it. On failure, restore the old one.
 bool __kmp_cpu_domain_owns_nested_nth(const kmp_nested_nthreads_t *list) {
   if (!TCR_4(__kmp_cpu_domains_active))
     return false;
@@ -501,7 +460,8 @@ static int __kmp_cpu_domain_enter(int device_num, const int *cpus, int num_cpus,
     KMP_CPU_ALLOC(d->root_mask);
     d->num_cpus = distinct;
     d->platform_admitted = platform_admitted;
-    __kmp_cpu_domain_find_places(d->mask, &d->first_place, &d->last_place);
+    __kmp_affinity_build_domain_places(d->places, d->mask, distinct,
+                                       platform_admitted);
     if (__kmp_cpu_domain_extra_mask == nullptr) {
       KMP_CPU_ALLOC(__kmp_cpu_domain_extra_mask);
       KMP_CPU_ZERO(__kmp_cpu_domain_extra_mask);
@@ -566,6 +526,8 @@ static void __kmp_cpu_domain_reset_root(kmp_info_t *th, kmp_root_t *root,
     th->th.th_set_nested_nth_sz = 0;
   }
   root->r.r_root_team->t.t_nested_nth = &d->nested_nth;
+  __kmp_cpu_domain_get_places(d, &th->th.th_first_place, &th->th.th_last_place);
+  th->th.th_new_place = th->th.th_current_place;
   if (!KMP_CPU_EQUAL(th->th.th_affin_mask, d->root_mask)) {
     root->r.r_affinity_assigned = FALSE;
     __kmp_assign_root_init_mask();

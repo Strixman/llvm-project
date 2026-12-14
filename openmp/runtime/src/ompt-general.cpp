@@ -730,6 +730,10 @@ OMPT_API_ROUTINE int ompt_get_num_places(void) {
 #else
   if (!KMP_AFFINITY_CAPABLE())
     return 0;
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (auto *th = __kmp_cpu_domain_thread())
+    return __kmp_cpu_domain_places(th->th.th_domain)->num_masks;
+#endif
   return __kmp_affinity.num_masks;
 #endif
 }
@@ -746,6 +750,10 @@ OMPT_API_ROUTINE int ompt_get_place_proc_ids(int place_num, int ids_size,
     tmp_ids[j] = 0;
   if (!KMP_AFFINITY_CAPABLE())
     return 0;
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (auto *th = __kmp_cpu_domain_thread())
+    return __kmp_cpu_domain_place_procs(th, place_num, ids, ids_size);
+#endif
   if (place_num < 0 || place_num >= (int)__kmp_affinity.num_masks)
     return 0;
   /* TODO: Is this safe for asynchronous call from signal handler during runtime
@@ -807,6 +815,14 @@ OMPT_API_ROUTINE int ompt_get_partition_place_nums(int place_nums_size,
   thread = __kmp_thread_from_gtid(gtid);
   if (thread == NULL)
     return 0;
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (thread->th.th_domain) {
+    int count = __kmp_cpu_domain_partition(thread, nullptr, nullptr);
+    if (place_nums && count <= place_nums_size)
+      __kmp_cpu_domain_partition(thread, place_nums, nullptr);
+    return count;
+  }
+#endif
   first_place = thread->th.th_first_place;
   last_place = thread->th.th_last_place;
   if (first_place < 0 || last_place < 0)
