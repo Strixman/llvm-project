@@ -4772,12 +4772,34 @@ void __kmp_affinity_build_domain_places(kmp_affinity_t &local,
     for (int i = first; i <= last; ++i)
       append(KMP_CPU_INDEX(host.masks, i));
   } else {
+    // With duplicates, sortTopology emits a mask per hardware thread,
+    // even when several threads share a core or socket mask. Keep one
+    // occurrence per remaining CPU, without folding explicit places.
+    kmp_affin_mask_t *remaining = nullptr;
+    if (host.flags.dups && host.type != affinity_explicit) {
+      KMP_CPU_ALLOC(remaining);
+      KMP_CPU_COPY(remaining, domain);
+    }
     for (unsigned i = 0; i < host.num_masks; ++i) {
       KMP_CPU_COPY(part, KMP_CPU_INDEX(host.masks, i));
       KMP_CPU_AND(part, domain);
-      if (!KMP_CPU_ISEMPTY(part))
-        append(part);
+      if (KMP_CPU_ISEMPTY(part))
+        continue;
+      if (remaining) {
+        int cpu;
+        KMP_CPU_SET_ITERATE(cpu, part) {
+          if (KMP_CPU_ISSET(cpu, remaining)) {
+            KMP_CPU_CLR(cpu, remaining);
+            break;
+          }
+        }
+        if (cpu == part->end())
+          continue;
+      }
+      append(part);
     }
+    if (remaining)
+      KMP_CPU_FREE(remaining);
     // A user place list may omit CPUs. Use the same granularity masks
     // computed by the host parser for the remaining topology entries.
     for (int i = 0; __kmp_topology && i < __kmp_topology->get_num_hw_threads();

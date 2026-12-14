@@ -11,6 +11,7 @@
 // RUN: env OMP_PLACES=threads OMP_PROC_BIND=primary %libomp-run outside primary
 // RUN: env OMP_PLACES=threads OMP_PROC_BIND=spread,close %libomp-run outside nested
 // RUN: env KMP_AFFINITY=verbose,granularity=fine,compact %libomp-run
+// RUN: env KMP_AFFINITY=granularity=socket,compact,duplicates %libomp-run single
 // REQUIRES: linux, affinity, multicpu
 // clang-format on
 
@@ -175,7 +176,16 @@ int main(int argc, char **argv) {
   }
   if (!inside(&start) || last_cpu() < 0 || cpu_domain_prepare())
     abort();
-  if (argc > 2 && !strcmp(argv[1], "admit")) {
+  if (!strcmp(mode, "single")) {
+    // A compact host list can repeat a socket mask for every hardware
+    // thread. Only the CPU in this domain may contribute a place.
+    for (int c = CPU_SETSIZE - 1; c >= 0; --c)
+      if (CPU_ISSET(c, &start)) {
+        add_cpu(c, 0);
+        break;
+      }
+    exercise();
+  } else if (argc > 2 && !strcmp(argv[1], "admit")) {
     for (char *p = strtok(argv[2], ","); p; p = strtok(NULL, ","))
       add_cpu(atoi(p), 1);
     exercise();
