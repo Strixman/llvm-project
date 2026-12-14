@@ -252,6 +252,9 @@ GenericDeviceTy::loadBinary(GenericPluginTy &Plugin, StringRef InputTgtImage,
     return Plugin::error(ErrorCode::INVALID_BINARY,
                          "provided binary image is empty");
 
+  if (auto Err = checkImageBeforeLoad(InputTgtImage))
+    return std::move(Err);
+
   std::unique_ptr<MemoryBuffer> Buffer;
   if (identify_magic(InputTgtImage) == file_magic::bitcode) {
     auto CompiledImageOrErr = Plugin.getJIT().process(InputTgtImage, *this);
@@ -1211,7 +1214,13 @@ int32_t GenericPluginTy::isDeviceCompatible(int32_t DeviceId, StringRef Image) {
     auto MatchOrErr = checkBitcodeImage(Image);
     if (Error Err = MatchOrErr.takeError())
       return HandleError(std::move(Err));
-    return *MatchOrErr;
+    if (!*MatchOrErr)
+      return false;
+
+    auto CompatibleOrErr = isBitcodeCompatible(DeviceId);
+    if (Error Err = CompatibleOrErr.takeError())
+      return HandleError(std::move(Err));
+    return *CompatibleOrErr;
   }
   default:
     auto MatchOrErr = isImageCompatible(DeviceId, Image);

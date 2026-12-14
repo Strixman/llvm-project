@@ -12,21 +12,28 @@
 
 #include <cassert>
 #include <cstddef>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
+#include "Shared/CPUDomain.h"
 #include "Shared/Debug.h"
 #include "Utils/ELF.h"
 
+#include "CPUGroupPlatform.h"
+#include "CPUGroups.h"
 #include "GlobalHandler.h"
 #include "OffloadAPI.h"
 #include "PluginInterface.h"
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Frontend/OpenMP/OMPConstants.h"
 #include "llvm/Frontend/OpenMP/OMPDeviceConstants.h"
 #include "llvm/Frontend/OpenMP/OMPGridValues.h"
+#include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
@@ -35,6 +42,7 @@
 #define NUM_DEVICES 4
 
 using namespace llvm::offload::debug;
+using llvm::offload::plugin::cpugroups::CPUGroup;
 
 namespace llvm {
 namespace offload {
@@ -129,15 +137,37 @@ private:
 struct GenELF64DeviceTy : public GenericDeviceTy {
   /// Create the device with a specific id.
   GenELF64DeviceTy(GenericPluginTy &Plugin, int32_t DeviceId,
-                   int32_t NumDevices)
-      : GenericDeviceTy(Plugin, DeviceId, NumDevices, GenELF64GridValues) {}
+                   int32_t NumDevices, const CPUGroup *Group)
+      : GenericDeviceTy(Plugin, DeviceId, NumDevices, GenELF64GridValues),
+        Group(Group) {}
 
   ~GenELF64DeviceTy() {}
 
-  /// Initialize the device, which is a no-op
+  /// Initialize the device. A CPU-group device is found by its UID, which
+  /// names the group.
   Error initImpl(GenericPluginTy &Plugin,
                  GenericProfilerTy *ProfilerPtr) override {
+    if (Group)
+      setDeviceUidFromVendorUid("cpugroup-" + Group->Name);
     return Plugin::success();
+  }
+
+  /// CPU-group devices run only ELF images: a bitcode image would be compiled
+  /// and loaded without any check of the group's CPUs.
+  Error checkImageBeforeLoad(StringRef Image) override {
+    if (!Group)
+      return Plugin::success();
+    switch (identify_magic(Image)) {
+    case file_magic::elf:
+    case file_magic::elf_relocatable:
+    case file_magic::elf_executable:
+    case file_magic::elf_shared_object:
+      return Plugin::success();
+    default:
+      return Plugin::error(ErrorCode::INVALID_BINARY,
+                           "CPU group '%s' accepts only ELF images",
+                           Group->Name.c_str());
+    }
   }
 
   /// Unload the binary image.
@@ -436,6 +466,9 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
   }
 
 private:
+  /// The CPU group this device runs on, or null for a stock host device.
+  const CPUGroup *Group;
+
   /// Grid values for Generic ELF64 plugins.
   static constexpr llvm::omp::GV GenELF64GridValues = {
       1, // GV_Slot_Size
@@ -492,19 +525,43 @@ struct GenELF64PluginTy final : public GenericPluginTy {
   ~GenELF64PluginTy() = default;
   /// Initialize the plugin and return the number of devices.
   Expected<int32_t> initImpl() override {
-    ODBG(OLDT_Init) << "GenELF64 plugin detected " << ODBG_IF_LEVEL(2)
-                    << NUM_DEVICES << " " << ODBG_RESET_LEVEL() << "devices";
+    const char *Groups = std::getenv(cpugroups::GroupsEnvVar);
+    if (!Groups || !*Groups) {
+      ODBG(OLDT_Init) << "GenELF64 plugin detected " << ODBG_IF_LEVEL(2)
+                      << NUM_DEVICES << " " << ODBG_RESET_LEVEL() << "devices";
+      return NUM_DEVICES;
+    }
 
-    return NUM_DEVICES;
+    // A refused variable gives no device, never the stock devices: a program
+    // that asked for groups must not run on CPUs it did not name.
+    GroupsRequested = true;
+    if (auto Err = initGroups(Groups)) {
+      REPORT() << toString(std::move(Err));
+      CPUGroups.clear();
+      return 0;
+    }
+    return CPUGroups.size();
   }
 
   /// Deinitialize the plugin.
   Error deinitImpl() override { return Plugin::success(); }
 
-  /// Creates a generic ELF device.
+  /// Creates a generic ELF device; device I runs CPU group I if groups are
+  /// set.
   GenericDeviceTy *createDevice(GenericPluginTy &Plugin, int32_t DeviceId,
                                 int32_t NumDevices) override {
-    return new GenELF64DeviceTy(Plugin, DeviceId, NumDevices);
+    const CPUGroup *Group =
+        GroupsRequested ? &CPUGroups[static_cast<size_t>(DeviceId)] : nullptr;
+    return new GenELF64DeviceTy(Plugin, DeviceId, NumDevices, Group);
+  }
+
+  /// CPU-group devices accept only ELF images (see checkImageBeforeLoad).
+  Expected<bool> isBitcodeCompatible(uint32_t DeviceId) const override {
+    if (!GroupsRequested)
+      return true;
+    REPORT() << "CPU group '" << CPUGroups[DeviceId].Name
+             << "' accepts only ELF images; a bitcode image is refused";
+    return false;
   }
 
   Expected<std::unique_ptr<PluginContextTy>>
@@ -562,6 +619,127 @@ struct GenELF64PluginTy final : public GenericPluginTy {
   }
 
   const char *getName() const override { return GETNAME(TARGET_NAME); }
+
+private:
+  /// Validate LIBOMPTARGET_HOST_CPU_GROUPS and fill CPUGroups.
+  Error initGroups(StringRef Value) {
+#ifndef __linux__
+    return Plugin::error(ErrorCode::UNSUPPORTED,
+                         "%s: CPU groups are supported on Linux only",
+                         cpugroups::GroupsEnvVar);
+#else
+    const kmp_cpu_domain_interface_t *Table = getCPUDomainInterface();
+    if (!Table || !usesOneSharedRuntime(*Table) || programDefinesRuntime())
+      return Plugin::error(ErrorCode::UNSUPPORTED,
+                           "%s needs the shared libomp this program uses, "
+                           "with CPU-domain support",
+                           cpugroups::GroupsEnvVar);
+    // Initialize libomp and start its hidden helper threads on this host
+    // thread, so no group thread ever creates them.
+    if (int Rc = Table->prepare())
+      return Plugin::error(ErrorCode::BACKEND_FAILURE,
+                           "%s: libomp refused to prepare CPU domains (%d)",
+                           cpugroups::GroupsEnvVar, Rc);
+    auto Possible =
+        cpugroups::readSysCPUList("/sys/devices/system/cpu/possible");
+    if (!Possible)
+      return Possible.takeError();
+    auto Online = cpugroups::readSysCPUList("/sys/devices/system/cpu/online");
+    if (!Online)
+      return Online.takeError();
+    // Authorization is per CPU: libomp's start-up set, which does not depend
+    // on how this thread is bound, or a CPU the platform admits.
+    auto Allowed = [Table](int CPU) { return Table->cpu_allowed(CPU) == 1; };
+    cpugroups::CPUFacts Facts{std::move(*Possible), std::move(*Online), Allowed,
+                              cpugroups::platformAdmittedCPUs()};
+    auto GroupsOrErr = cpugroups::parseGroups(Value, Facts);
+    if (!GroupsOrErr)
+      return GroupsOrErr.takeError();
+#if defined(__riscv)
+    // Images run on every CPU of a group, and RISC-V CPUs of one machine can
+    // differ in extensions and vector length. Until images are checked
+    // against each group's CPUs, no group is published.
+    return Plugin::error(ErrorCode::UNSUPPORTED,
+                         "%s: CPU groups need an image ISA check against the "
+                         "group's CPUs, which this build lacks on RISC-V",
+                         cpugroups::GroupsEnvVar);
+#endif
+    CPUGroups = std::move(*GroupsOrErr);
+    return Plugin::success();
+#endif
+  }
+
+#ifdef __linux__
+  /// Groups need the libomp that compiled code calls to be the one that holds
+  /// the domain table, in one shared object that is not the program: a second
+  /// copy of the runtime would run the regions outside the domains.
+  static bool usesOneSharedRuntime(const kmp_cpu_domain_interface_t &Table) {
+    auto MapOf = [](const void *Addr) -> const void * {
+      // Only the identity of each link map is compared, so <link.h> (whose
+      // ELF macros clash with LLVM's) is not needed.
+      Dl_info Info;
+      void *Map = nullptr;
+      if (!Addr || !dladdr1(Addr, &Info, &Map, RTLD_DL_LINKMAP))
+        return nullptr;
+      return Map;
+    };
+    const void *Runtime = MapOf(&Table);
+    if (!Runtime || MapOf(Table.fork_call) != Runtime)
+      return false;
+    for (const char *Name :
+         {"__kmpc_fork_call", "__kmpc_global_thread_num", "__kmpc_barrier",
+          "__kmpc_for_static_init_4", "__kmpc_omp_task_alloc",
+          "omp_get_thread_num", "omp_get_num_threads"})
+      if (MapOf(dlsym(RTLD_DEFAULT, Name)) != Runtime)
+        return false;
+    void *Program = dlopen(nullptr, RTLD_NOW);
+    void *ProgramMap = nullptr;
+    bool IsProgram = !Program ||
+                     dlinfo(Program, RTLD_DI_LINKMAP, &ProgramMap) != 0 ||
+                     ProgramMap == Runtime;
+    if (Program)
+      dlclose(Program);
+    return !IsProgram && dlsym(RTLD_DEFAULT, "omp_get_device_from_uid");
+  }
+
+  /// A program that links libomp.a with lld exports none of it, so the check
+  /// above cannot see that second copy of the runtime; the program's symbol
+  /// table can, unless the program is stripped.
+  static bool programDefinesRuntime() {
+    auto BufOrErr = MemoryBuffer::getFile("/proc/self/exe", /*IsText=*/false,
+                                          /*RequiresNullTerminator=*/false);
+    if (!BufOrErr)
+      return false;
+    auto ObjOrErr =
+        object::ObjectFile::createObjectFile((*BufOrErr)->getMemBufferRef());
+    if (!ObjOrErr) {
+      consumeError(ObjOrErr.takeError());
+      return false;
+    }
+    for (const object::SymbolRef &Sym : (*ObjOrErr)->symbols()) {
+      Expected<StringRef> Name = Sym.getName();
+      if (!Name) {
+        consumeError(Name.takeError());
+        continue;
+      }
+      if (*Name != "__kmpc_fork_call")
+        continue;
+      Expected<uint32_t> Flags = Sym.getFlags();
+      if (!Flags) {
+        consumeError(Flags.takeError());
+        continue;
+      }
+      if (!(*Flags & object::SymbolRef::SF_Undefined))
+        return true;
+    }
+    return false;
+  }
+#endif
+
+  /// Whether LIBOMPTARGET_HOST_CPU_GROUPS was set; if so every device of
+  /// this plugin is a CPU group, and CPUGroups[I] belongs to device I.
+  bool GroupsRequested = false;
+  std::vector<CPUGroup> CPUGroups;
 };
 
 template <typename... ArgsTy>

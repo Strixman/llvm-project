@@ -907,6 +907,13 @@ struct GenericDeviceTy : public DeviceAllocatorTy {
   loadBinaryImpl(std::unique_ptr<MemoryBuffer> &&TgtImage, int32_t ImageId,
                  PluginContextTy *Context) = 0;
 
+  /// Check an image before loadBinary does anything with it, before any
+  /// compilation and before any of its code can run. The default accepts
+  /// every image.
+  virtual Error checkImageBeforeLoad(StringRef TgtImage) {
+    return Error::success();
+  }
+
   /// Unload a previously loaded Image from the device
   Error unloadBinary(DeviceImageTy *Image);
   virtual Error unloadBinaryImpl(DeviceImageTy *Image) = 0;
@@ -1511,6 +1518,13 @@ struct GenericPluginTy {
   /// we could not move this function into GenericDeviceTy.
   virtual Expected<bool> isELFCompatible(uint32_t DeviceID,
                                          StringRef Image) const = 0;
+
+  /// Indicate if device \p DeviceID accepts bitcode images, which the plugin
+  /// would compile before loading them. Called after the bitcode's target
+  /// matched; the default accepts them.
+  virtual Expected<bool> isBitcodeCompatible(uint32_t DeviceID) const {
+    return true;
+  }
 
   /// Indicate if an image is compatible with the plugin. This is called if
   /// the image is not recognized as compatible by the common layer. This gives
