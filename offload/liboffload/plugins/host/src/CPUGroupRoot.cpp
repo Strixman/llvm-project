@@ -251,6 +251,9 @@ void GroupRoot::startLocked() {
       Err = "root stack size overflow";
     else {
       Size = (Size + Page - 1) / Page * Page;
+      debug("starting the root of device " + std::to_string(DeviceNum) +
+            ", stack " + std::to_string(Size) + " bytes, wait time " +
+            std::to_string(Ops.WaitTimeUs ? Ops.WaitTimeUs() : 0) + " us");
       if (int Rc = pthread_attr_setstacksize(&Attr, Size))
         Err = "pthread_attr_setstacksize(" + std::to_string(Size) +
               "): " + errnoText(Rc);
@@ -329,6 +332,9 @@ void *GroupRoot::rootMain(void *Arg) {
     Err = "pthread_sigmask (root): " + errnoText(Rc);
   R.hook(RootStep::RootRecords);
 
+  R.debug(Err.empty() ? "root runs on CPUs " + cpuList(R.Group.CPUs) +
+                            " as device " + std::to_string(R.DeviceNum)
+                      : "root failed: " + Err);
   pthread_mutex_lock(&R.Lock);
   R.RootFailure = std::move(Err);
   R.RootReported = true;
@@ -508,6 +514,7 @@ bool GroupRoot::stop() {
     wakeRootLocked();
     pthread_cond_broadcast(&StateChanged);
     pthread_mutex_unlock(&Lock);
+    debug("left running: stopped from a thread of a CPU group");
     return false;
   }
   pthread_mutex_lock(&Lock);
@@ -543,6 +550,9 @@ bool GroupRoot::stop() {
     if (pthread_join(Thread, nullptr))
       Abandoned = true;
   }
+  debug(Abandoned ? "root could not be joined"
+        : Join    ? "root stopped and joined"
+                  : "stopped without a root");
   pthread_mutex_lock(&Lock);
   Joining = false;
   S = State::Stopped;

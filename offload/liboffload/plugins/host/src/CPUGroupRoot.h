@@ -88,6 +88,8 @@ struct RootOps {
   std::function<int(pthread_attr_t *)> DestroyAttr = pthread_attr_destroy;
   /// Test hook; empty in the plugin.
   std::function<void(RootStep)> Hook;
+  /// Debug output (LIBOMPTARGET_DEBUG in the plugin); may be empty.
+  std::function<void(const std::string &)> Debug;
 };
 
 class GroupRoot {
@@ -143,6 +145,10 @@ private:
   void hook(RootStep Step) {
     if (Ops.Hook)
       Ops.Hook(Step);
+  }
+  void debug(const std::string &Msg) {
+    if (Ops.Debug)
+      Ops.Debug("CPU group '" + Group.Name + "': " + Msg);
   }
   static void *rootMain(void *Arg);
   static void runJob(void *Arg);

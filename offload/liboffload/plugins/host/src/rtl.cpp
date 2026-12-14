@@ -42,6 +42,7 @@
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 
 // The number of devices in this plugin.
@@ -764,6 +765,30 @@ private:
     }
 #endif
     CPUGroups = std::move(*GroupsOrErr);
+    for (size_t I = 0; I < CPUGroups.size(); ++I) {
+      const CPUGroup &G = CPUGroups[I];
+      std::string CPUs, Admitted;
+      for (size_t C = 0; C < G.CPUs.size(); ++C) {
+        (CPUs.empty() ? CPUs : CPUs += ",") += std::to_string(G.CPUs[C]);
+        if (G.Admitted[C])
+          (Admitted.empty() ? Admitted : Admitted += ",") +=
+              std::to_string(G.CPUs[C]);
+      }
+      ODBG(OLDT_Init) << "CPU group '" << G.Name << "': plugin device " << I
+                      << ", CPUs " << CPUs << ", admitted by platform "
+                      << cpugroups::platformName() << ": "
+                      << (Admitted.empty() ? "none" : Admitted);
+#if defined(__riscv) && defined(__linux__)
+      ODBG(OLDT_Init) << "CPU group '" << G.Name << "': IMA_EXT_0 "
+                      << llvm::format_hex(GroupISA[I].ImaExt0, 18) << ", VLEN "
+                      << (GroupISA[I].VLen ? std::to_string(*GroupISA[I].VLen)
+                                           : std::string("unknown"))
+                      << "; start-up CPUs IMA_EXT_0 "
+                      << llvm::format_hex(HostISA.ImaExt0, 18) << ", VLEN "
+                      << (HostISA.VLen ? std::to_string(*HostISA.VLen)
+                                       : std::string("unknown"));
+#endif
+    }
     // After fork() group devices refuse in the child until it calls exec;
     // the handler only sets a flag, so it touches no lock.
     static const int AtFork =
@@ -894,6 +919,7 @@ cpugroups::RootOps GenELF64DeviceTy::rootOps() const {
   if (auto F = reinterpret_cast<CountTy>(
           dlsym(RTLD_DEFAULT, "omp_get_initial_device")))
     Ops.InitialDevice = F;
+  Ops.Debug = [](const std::string &Msg) { ODBG(OLDT_Init) << Msg; };
   const CPUGroup &G = *Group;
   Ops.PrepareRootThread = [&G]() -> std::string {
     if (auto Err = cpugroups::platformPrepareRootThread(G))
