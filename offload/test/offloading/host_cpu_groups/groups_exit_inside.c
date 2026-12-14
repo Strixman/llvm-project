@@ -1,4 +1,5 @@
 // REQUIRES: host || riscv64-unknown-linux-gnu
+// REQUIRES: host-at-least-4-cpus
 // RUN: %libomptarget-compile-run-and-check-generic
 
 // exit() called inside a group region, on the root or on a worker, ends the
@@ -19,7 +20,7 @@ int main(int argc, char **argv) {
 #pragma omp target device(d) firstprivate(on_worker)
     {
 #pragma omp parallel num_threads(2)
-      if (omp_get_thread_num() == (on_worker && omp_get_num_threads() > 1))
+      if (omp_get_thread_num() == on_worker)
         exit(3);
     }
     return 0;

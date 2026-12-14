@@ -1,4 +1,5 @@
 // REQUIRES: host || riscv64-unknown-linux-gnu
+// REQUIRES: host-at-least-2-cpus
 // RUN: %libomptarget-compile-run-and-check-generic
 
 // Every region on a group starts from the device's initial state: a region
@@ -29,6 +30,7 @@ static struct icvs read_icvs(void) {
 
 int main(int argc, char **argv) {
   groups_setup(argv);
+  GROUPS_CHECK(groups_count == 2);
   for (int g = 0; g < groups_count; ++g) {
     int d = groups_device(g);
     struct icvs first, second;
@@ -49,7 +51,5 @@ int main(int argc, char **argv) {
                  first.allocator == second.allocator);
     printf("reset %d\n", g);
   }
-  if (groups_count == 1)
-    printf("reset 1\n");
   return 0;
 }

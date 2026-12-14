@@ -1,18 +1,21 @@
 // clang-format off
 // REQUIRES: host || riscv64-unknown-linux-gnu
 // RUN: %libomptarget-compile-generic
-// RUN: %libomptarget-run-fail-generic kernel 2>&1 | %fcheck-generic
-// RUN: env OMP_TARGET_OFFLOAD=MANDATORY %libomptarget-run-fail-generic data \
-// RUN:   2>&1 | %fcheck-generic
+// RUN: env LIBOMPTARGET_INFO=8 OMP_TARGET_OFFLOAD=DEFAULT %libomptarget-run-fail-generic kernel 2>&1 | %fcheck-generic
+// RUN: env LIBOMPTARGET_INFO=8 OMP_TARGET_OFFLOAD=MANDATORY %libomptarget-run-fail-generic kernel 2>&1 | %fcheck-generic
+// RUN: env LIBOMPTARGET_INFO=8 OMP_TARGET_OFFLOAD=DEFAULT %libomptarget-run-fail-generic data 2>&1 | %fcheck-generic
+// RUN: env LIBOMPTARGET_INFO=8 OMP_TARGET_OFFLOAD=MANDATORY %libomptarget-run-fail-generic data 2>&1 | %fcheck-generic
 // clang-format on
 
 // A target construct reached from a group region through host code is refused
 // before anything is mapped, and stops the program: the default policy is
 // mandatory once devices exist.
 
+// CHECK-NOT: Creating new map entry
 // CHECK: target construct reached from inside a CPU-group device region
 // CHECK-NOT: nested construct ran
 // CHECK-NOT: mapped
+// CHECK-NOT: Creating new map entry
 
 #include "groups.h"
 

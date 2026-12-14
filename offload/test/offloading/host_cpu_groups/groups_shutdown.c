@@ -1,6 +1,7 @@
 // REQUIRES: host || riscv64-unknown-linux-gnu
-// RUN: %libomptarget-compile-generic
+// RUN: %libomptarget-compile-generic -ldl
 // RUN: %libomptarget-run-generic
+// RUN: env OMP_STACKSIZE=5632K %libomptarget-run-generic starting
 
 // main returns while a region runs on each group: the shutdown waits for those
 // regions, stops admission and joins each root, without a hang, and the
@@ -13,14 +14,14 @@
 // Draining accepted jobs and stopping while a root starts are forced in
 // RootQueueTest.
 
-#include "groups.h"
-#include <pthread.h>
+#include "groups_starting.h"
 
-static int started;
+static int started, during_start;
 
 static void *launcher(void *arg) {
   long id = (long)arg;
   int d = groups_device((int)(id % groups_count)), bad = 0, *s = &started;
+  hold_root = during_start;
 #pragma omp target device(d) map(tofrom : bad) firstprivate(s)
   {
     __atomic_fetch_add(s, 1, __ATOMIC_RELEASE);
@@ -35,6 +36,16 @@ static void *launcher(void *arg) {
 int main(int argc, char **argv) {
   groups_setup(argv);
   pthread_t t;
+  if (argc > 1 && !strcmp(argv[1], "starting")) {
+    // The first exit handler releases the creator. No launch can begin
+    // after main returns.
+    during_start = 1;
+    GROUPS_CHECK(!atexit(resume_start));
+    GROUPS_CHECK(!pthread_create(&t, NULL, launcher, NULL));
+    GROUPS_CHECK(!pthread_detach(t));
+    wait_for_start();
+    return 0;
+  }
   for (long i = 0; i < groups_count; ++i) {
     GROUPS_CHECK(!pthread_create(&t, NULL, launcher, (void *)i));
     GROUPS_CHECK(!pthread_detach(t));

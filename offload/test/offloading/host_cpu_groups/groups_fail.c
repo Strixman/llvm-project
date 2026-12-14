@@ -1,5 +1,6 @@
 // clang-format off
 // REQUIRES: host || riscv64-unknown-linux-gnu
+// REQUIRES: host-at-least-4-cpus
 // RUN: %clang -shared -fPIC -DSHIM %s -o %t.so -ldl
 // RUN: %libomptarget-compile-generic
 // RUN: env GROUPS_SHIM=%t.so %libomptarget-run-generic 2>&1 | %fcheck-generic

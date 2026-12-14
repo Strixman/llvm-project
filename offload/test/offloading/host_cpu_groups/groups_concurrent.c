@@ -1,4 +1,5 @@
 // REQUIRES: host || riscv64-unknown-linux-gnu
+// REQUIRES: host-at-least-2-cpus
 // RUN: %libomptarget-compile-run-and-check-generic
 
 // Regions on different groups run at the same time; regions on one group run
@@ -25,7 +26,7 @@ static void *launch(void *arg) {
     while (!__atomic_load_n(other, __ATOMIC_SEQ_CST) && omp_get_wtime() < end)
       sched_yield();
     if (__atomic_load_n(other, __ATOMIC_SEQ_CST))
-      __atomic_store_n(seen, 1, __ATOMIC_SEQ_CST);
+      __atomic_fetch_add(seen, 1, __ATOMIC_SEQ_CST);
   }
   return NULL;
 }
@@ -48,13 +49,12 @@ static void *same(void *arg) {
 int main(int argc, char **argv) {
   groups_setup(argv);
   pthread_t t[2];
-  if (groups_count == 2) {
-    for (long g = 0; g < 2; ++g)
-      GROUPS_CHECK(!pthread_create(&t[g], NULL, launch, (void *)g));
-    for (int g = 0; g < 2; ++g)
-      GROUPS_CHECK(!pthread_join(t[g], NULL));
-    GROUPS_CHECK(seen_other);
-  }
+  GROUPS_CHECK(groups_count == 2);
+  for (long g = 0; g < 2; ++g)
+    GROUPS_CHECK(!pthread_create(&t[g], NULL, launch, (void *)g));
+  for (int g = 0; g < 2; ++g)
+    GROUPS_CHECK(!pthread_join(t[g], NULL));
+  GROUPS_CHECK(seen_other == 2);
   printf("different groups overlapped\n");
   inside[0] = 0;
   for (int i = 0; i < 2; ++i)
