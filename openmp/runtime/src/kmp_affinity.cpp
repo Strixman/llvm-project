@@ -4827,6 +4827,10 @@ static void __kmp_aux_affinity_initialize_masks(kmp_affinity_t &affinity) {
                                   __kmp_affin_fullMask);
         KMP_INFORM(InitOSProcSetNotRespect, env_var, buf);
       }
+#if KMP_CPU_DOMAINS_SUPPORTED
+      // CPU domains admit only CPUs of the mask the process started with.
+      __kmp_cpu_domain_save_initial_mask(__kmp_affin_fullMask);
+#endif
       __kmp_avail_proc =
           __kmp_affinity_entire_machine_mask(__kmp_affin_fullMask);
 #if KMP_OS_WINDOWS
@@ -5395,6 +5399,32 @@ void __kmp_affinity_set_init_mask(int gtid, int isa_root) {
   else
     affinity = &__kmp_affinity;
 
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // Threads of a CPU domain never leave it. The root's domain is in its root
+  // structure; a worker inherits the domain of the root that created it.
+  struct kmp_cpu_domain *domain = nullptr;
+  if (!is_hidden_helper)
+    domain = isa_root ? th->th.th_root->r.r_domain : th->th.th_domain;
+  if (domain) {
+    __kmp_cpu_domain_select_init_mask(domain, gtid, isa_root, &i, &mask);
+    th->th.th_current_place = i;
+    if (isa_root) {
+      th->th.th_new_place = i;
+      __kmp_cpu_domain_get_places(domain, &th->th.th_first_place,
+                                  &th->th.th_last_place);
+    } else if (KMP_AFFINITY_NON_PROC_BIND) {
+      __kmp_cpu_domain_get_places(domain, &th->th.th_first_place,
+                                  &th->th.th_last_place);
+    }
+    if (i >= 0) {
+      th->th.th_topology_ids = __kmp_affinity.ids[i];
+      th->th.th_topology_attrs = __kmp_affinity.attrs[i];
+    }
+    KMP_CPU_COPY(th->th.th_affin_mask, mask);
+    return;
+  }
+#endif
+
   if (KMP_AFFINITY_NON_PROC_BIND || is_hidden_helper) {
     if ((affinity->type == affinity_none) ||
         (affinity->type == affinity_balanced) ||
@@ -5544,6 +5574,13 @@ int __kmp_aux_set_affinity(void **mask) {
   }
 
   gtid = __kmp_entry_gtid();
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // A CPU-group device thread keeps its domain's binding: refuse, even for a
+  // mask inside the domain, because this call also resets the thread's place
+  // partition to the whole host place list.
+  if (__kmp_threads[gtid]->th.th_domain != nullptr)
+    return -1;
+#endif
   KA_TRACE(
       1000, (""); {
         char buf[KMP_AFFIN_MASK_PRINT_LEN];
@@ -5791,6 +5828,11 @@ int __kmp_get_first_osid_with_ecore(void) {
 
 // Dynamic affinity settings - Affinity balanced
 void __kmp_balanced_affinity(kmp_info_t *th, int nthreads) {
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // Threads of a CPU domain keep their domain binding.
+  if (th->th.th_domain)
+    return;
+#endif
   KMP_DEBUG_ASSERT(th);
   bool fine_gran = true;
   int tid = th->th.th_info.ds.ds_tid;

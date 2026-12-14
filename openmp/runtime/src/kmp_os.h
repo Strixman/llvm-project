@@ -89,6 +89,14 @@
 #define KMP_GROUP_AFFINITY 0
 #endif
 
+// CPU domains confine a foreign root thread and its workers to a CPU set.
+// They are used by the offload host plugin for CPU-group devices.
+#if KMP_AFFINITY_SUPPORTED && KMP_OS_LINUX
+#define KMP_CPU_DOMAINS_SUPPORTED 1
+#else
+#define KMP_CPU_DOMAINS_SUPPORTED 0
+#endif
+
 #if (KMP_OS_LINUX || (KMP_OS_FREEBSD && __FreeBSD_version >= 1301000))
 #define KMP_HAVE_SCHED_GETCPU 1
 #else

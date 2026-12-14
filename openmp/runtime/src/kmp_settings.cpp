@@ -1120,8 +1120,11 @@ static void __kmp_stg_print_nested(kmp_str_buf_t *buffer, char const *name,
                       __kmp_dflt_max_active_levels);
 } // __kmp_stg_print_nested
 
-static void __kmp_parse_nested_num_threads(const char *var, const char *env,
-                                           kmp_nested_nthreads_t *nth_array) {
+// Parse an OMP_NUM_THREADS-style list into nth_array. Returns the number of
+// entries, or 0 after a warning if env is not a valid list. No side effects
+// beyond nth_array and the warning.
+int __kmp_parse_nested_num_threads_list(const char *var, const char *env,
+                                        kmp_nested_nthreads_t *nth_array) {
   const char *next = env;
   const char *scan = next;
 
@@ -1138,7 +1141,7 @@ static void __kmp_parse_nested_num_threads(const char *var, const char *env,
     // Next character is not an integer or not a comma => end of list
     if (((*next < '0') || (*next > '9')) && (*next != ',')) {
       KMP_WARNING(NthSyntaxError, var, env);
-      return;
+      return 0;
     }
     // The next character is ','
     if (*next == ',') {
@@ -1159,15 +1162,13 @@ static void __kmp_parse_nested_num_threads(const char *var, const char *env,
       SKIP_WS(tmp);
       if ((*next == ' ' || *next == '\t') && (*tmp >= '0' && *tmp <= '9')) {
         KMP_WARNING(NthSpacesNotAllowed, var, env);
-        return;
+        return 0;
       }
     }
   }
-  if (!__kmp_dflt_max_active_levels_set && total > 1)
-    __kmp_dflt_max_active_levels = KMP_MAX_ACTIVE_LEVELS_LIMIT;
   if (total <= 0) {
     KMP_WARNING(NthSyntaxError, var, env);
-    return;
+    return 0;
   }
 
   // Check if the nested nthreads array exists
@@ -1247,6 +1248,14 @@ static void __kmp_parse_nested_num_threads(const char *var, const char *env,
       nth_array->nth[i++] = num;
     }
   }
+  return nth_array->used;
+}
+
+static void __kmp_parse_nested_num_threads(const char *var, const char *env,
+                                           kmp_nested_nthreads_t *nth_array) {
+  int total = __kmp_parse_nested_num_threads_list(var, env, nth_array);
+  if (!__kmp_dflt_max_active_levels_set && total > 1)
+    __kmp_dflt_max_active_levels = KMP_MAX_ACTIVE_LEVELS_LIMIT;
 }
 
 static void __kmp_stg_parse_num_threads(char const *name, char const *value,

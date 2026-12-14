@@ -1317,6 +1317,11 @@ static void __kmp_atfork_child(void) {
 
   ++__kmp_fork_count;
 
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // Device root threads do not exist in the child.
+  __kmp_cpu_domain_atfork_child();
+#endif
+
 #if KMP_AFFINITY_SUPPORTED
 #if KMP_OS_LINUX || KMP_OS_FREEBSD || KMP_OS_NETBSD || KMP_OS_DRAGONFLY ||     \
     KMP_OS_AIX
