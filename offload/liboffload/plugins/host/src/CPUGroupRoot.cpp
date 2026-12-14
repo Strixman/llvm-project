@@ -126,9 +126,51 @@ void GroupRoot::fail(std::string Msg) {
   pthread_cond_broadcast(&StateChanged);
 }
 
-void GroupRoot::leaveLocked() {
+uint64_t GroupRoot::registerImage() {
+  if (inForkChild() || !SyncFailure.empty())
+    return 0;
+  pthread_mutex_lock(&Lock);
+  uint64_t Image = ++NextImage;
+  Images.try_emplace(Image);
+  pthread_mutex_unlock(&Lock);
+  return Image;
+}
+
+bool GroupRoot::unloadImage(uint64_t Image) {
+  if (inForkChild() || !SyncFailure.empty())
+    return false;
+  bool CanWait = Ops.ThreadDeviceNum() < 0;
+  pthread_mutex_lock(&Lock);
+  auto It = Images.find(Image);
+  if (It == Images.end() || It->second.Unloading) {
+    pthread_mutex_unlock(&Lock);
+    return false;
+  }
+  // References remain valid across a rehash. Only this unloader can
+  // erase the entry, and the wait drops Lock while the root runs.
+  ImageState &State = It->second;
+  State.Unloading = true;
+  hook(RootStep::Unloading);
+  if (!CanWait && State.Leases) {
+    pthread_mutex_unlock(&Lock);
+    return false;
+  }
+  while (State.Leases)
+    pthread_cond_wait(&StateChanged, &Lock);
+  Images.erase(Image);
+  pthread_mutex_unlock(&Lock);
+  return true;
+}
+
+void GroupRoot::leaveLocked(uint64_t Image) {
   Callers.fetch_sub(1, std::memory_order_seq_cst);
-  if (Closing.load(std::memory_order_seq_cst))
+  bool Wake = Closing.load(std::memory_order_seq_cst);
+  if (Image) {
+    ImageState &State = Images.find(Image)->second;
+    if (--State.Leases == 0 && State.Unloading)
+      Wake = true;
+  }
+  if (Wake)
     pthread_cond_broadcast(&StateChanged);
 }
 
@@ -260,6 +302,7 @@ void *GroupRoot::rootMain(void *Arg) {
   R.RootFailure = std::move(Err);
   R.RootReported = true;
   R.publishLocked();
+  R.hook(RootStep::RootReported);
   bool Failed = R.S == State::Failed || !R.RootFailure.empty();
   while (!Failed) {
     while (R.Queue.empty() && !R.StopRequested && R.S != State::Failed)
@@ -313,7 +356,8 @@ void GroupRoot::waitDone(Job &J) {
   pthread_mutex_unlock(&Lock);
 }
 
-std::string GroupRoot::launch(void (*Func)(void **), void **Args) {
+std::string GroupRoot::launch(void (*Func)(void **), void **Args,
+                              uint64_t Image) {
   // A fork child may have inherited Lock in any state; touch nothing.
   if (inForkChild())
     return "CPU-group devices are not available in a child process before "
@@ -322,8 +366,9 @@ std::string GroupRoot::launch(void (*Func)(void **), void **Args) {
     return SyncFailure;
   // Either a stopper sees this caller, or this caller sees the stopper.
   Callers.fetch_add(1, std::memory_order_seq_cst);
+  uint64_t Lease = 0;
   auto Refuse = [&](std::string Msg) {
-    leaveLocked();
+    leaveLocked(Lease);
     pthread_mutex_unlock(&Lock);
     return Msg;
   };
@@ -332,6 +377,14 @@ std::string GroupRoot::launch(void (*Func)(void **), void **Args) {
     pthread_mutex_lock(&Lock);
     return Refuse(Closed);
   }
+  pthread_mutex_lock(&Lock);
+  auto It = Images.find(Image);
+  if (It == Images.end() || It->second.Unloading)
+    return Refuse("the kernel image is being unloaded");
+  ++It->second.Leases;
+  Lease = Image;
+  pthread_mutex_unlock(&Lock);
+  hook(RootStep::Leased);
   if (Ops.ThreadDeviceNum() >= 0) {
     pthread_mutex_lock(&Lock);
     return Refuse("target construct reached from inside a CPU-group device "
@@ -392,12 +445,13 @@ std::string GroupRoot::launch(void (*Func)(void **), void **Args) {
   hook(RootStep::CallerLeaving);
   pthread_mutex_lock(&Lock);
   --Submitters;
-  leaveLocked();
-  pthread_mutex_unlock(&Lock);
+  std::string Msg;
   if (Result)
-    return "CPU group '" + Group.Name + "': libomp could not run the region (" +
-           std::to_string(Result) + ")";
-  return "";
+    Msg = "CPU group '" + Group.Name + "': libomp could not run the region (" +
+          std::to_string(Result) + ")";
+  leaveLocked(Lease);
+  pthread_mutex_unlock(&Lock);
+  return Msg;
 }
 
 bool GroupRoot::stop() {

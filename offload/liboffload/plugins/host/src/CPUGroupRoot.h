@@ -21,24 +21,29 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <optional>
 #include <pthread.h>
 #include <signal.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace llvm::offload::plugin::cpugroups {
 
 /// Points of the protocol where RootQueueTest can stop a thread.
 enum class RootStep {
+  Leased,         ///< The caller is counted and the image is pinned.
+  Unloading,      ///< New launches of this image are now refused.
   LookupStart,    ///< A caller is about to look up the device number.
   Elected,        ///< The starter was elected, before prepare.
   Created,        ///< The starter's pthread_create returned.
   StarterRecords, ///< The starter is about to record the handle.
   RootStarted,    ///< The root thread's first instruction.
   RootRecords,    ///< The root is about to record its start result.
+  RootReported,   ///< The root has published its start result under Lock.
   Submitted,      ///< A job was accepted.
   RootRunning,    ///< The root popped a job and is about to run it.
   DoneStored,     ///< The root published Done.
@@ -96,9 +101,14 @@ public:
   GroupRoot(const GroupRoot &) = delete;
   GroupRoot &operator=(const GroupRoot &) = delete;
 
+  /// Kernels cache a serial number, never a pointer into an image that
+  /// unload may have already freed. Serials are local to this device.
+  uint64_t registerImage();
+  bool unloadImage(uint64_t Image);
+
   /// Run Func(Args) as one region on the group's root and wait for it.
   /// Returns an empty string on success, else why it failed.
-  std::string launch(void (*Func)(void **), void **Args);
+  std::string launch(void (*Func)(void **), void **Args, uint64_t Image);
 
   /// Close admission, finish what was accepted, and join the root. From a
   /// thread of any group it neither waits nor joins, and returns false.
@@ -135,7 +145,7 @@ private:
   void startLocked(); // called with Lock held, returns with Lock held
   void publishLocked();
   void fail(std::string Msg);
-  void leaveLocked();
+  void leaveLocked(uint64_t Image);
   void waitDone(Job &J);
 
   const CPUGroup &Group;
@@ -158,6 +168,12 @@ private:
   std::atomic<bool> Abandoned{false};
   pthread_t Thread;
   sigset_t CreatorMask;
+  struct ImageState {
+    unsigned Leases = 0;
+    bool Unloading = false;
+  };
+  uint64_t NextImage = 0;
+  std::unordered_map<uint64_t, ImageState> Images;
   std::deque<Job *> Queue;
   int Submitters = 0;
 };

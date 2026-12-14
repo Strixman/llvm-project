@@ -11,7 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 #include <cassert>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -60,10 +59,30 @@ namespace plugin {
 struct GenELF64KernelTy;
 struct GenELF64DeviceTy;
 struct GenELF64PluginTy;
-struct GenELF64PluginTy;
 
 using llvm::endianness;
 using namespace error;
+
+/// Class implementing the GenELF64 device images properties.
+struct GenELF64DeviceImageTy : public DeviceImageTy {
+  /// Create the GenELF64 image with the id and the target image pointer.
+  GenELF64DeviceImageTy(int32_t ImageId, GenericDeviceTy &Device,
+                        std::unique_ptr<MemoryBuffer> &&TgtImage)
+      : DeviceImageTy(ImageId, Device, std::move(TgtImage)) {}
+
+  /// Getter and setter for the handle of the loaded image.
+  void *getHandle() const { return Handle; }
+  void setHandle(void *H) { Handle = H; }
+
+  uint64_t Serial = 0;
+
+private:
+  /// The image's handle from dlopen. The plugin owns it, so the image stays
+  /// mapped until unloadBinaryImpl: a handle kept in a process-wide set would
+  /// be closed by an exit handler that runs before the offload runtime's
+  /// own teardown, while a region may still execute the image's code.
+  void *Handle = nullptr;
+};
 
 /// Class implementing kernel functionalities for GenELF64.
 struct GenELF64KernelTy : public GenericKernelTy {
@@ -87,7 +106,7 @@ struct GenELF64KernelTy : public GenericKernelTy {
 
     // Save the function pointer, and the image a launch keeps loaded.
     Func = reinterpret_cast<KernelTy *>(Global.getPtr());
-    KernelImage = &Image;
+    KernelImage = static_cast<GenELF64DeviceImageTy &>(Image).Serial;
 
     return Plugin::success();
   }
@@ -125,57 +144,7 @@ private:
   /// The kernel function to execute.
   KernelTy *Func;
   /// The image that holds Func.
-  DeviceImageTy *KernelImage = nullptr;
-};
-
-/// Class implementing the GenELF64 device images properties.
-struct GenELF64DeviceImageTy : public DeviceImageTy {
-  /// Create the GenELF64 image with the id and the target image pointer.
-  GenELF64DeviceImageTy(int32_t ImageId, GenericDeviceTy &Device,
-                        std::unique_ptr<MemoryBuffer> &&TgtImage)
-      : DeviceImageTy(ImageId, Device, std::move(TgtImage)) {}
-
-  /// Getter and setter for the handle of the loaded image.
-  void *getHandle() const { return Handle; }
-  void setHandle(void *H) { Handle = H; }
-
-  /// A launch on a CPU group holds a lease on its image from launch entry
-  /// until the region ended, so the image cannot be unloaded under a queued
-  /// or running region. Refused once unloading began.
-  bool acquireLease() {
-    std::lock_guard<std::mutex> G(LeaseLock);
-    if (Unloading)
-      return false;
-    ++Leases;
-    return true;
-  }
-  void releaseLease() {
-    std::lock_guard<std::mutex> G(LeaseLock);
-    if (--Leases == 0)
-      NoLeases.notify_all();
-  }
-  /// Refuse new leases and wait until none is held. With Wait false (on a
-  /// group thread, which could be waiting for itself) fail instead.
-  bool waitUntilUnleased(bool Wait) {
-    std::unique_lock<std::mutex> G(LeaseLock);
-    Unloading = true;
-    if (!Wait)
-      return Leases == 0;
-    NoLeases.wait(G, [&] { return Leases == 0; });
-    return true;
-  }
-
-private:
-  /// The image's handle from dlopen. The plugin owns it, so the image stays
-  /// mapped until unloadBinaryImpl: a handle kept in a process-wide set would
-  /// be closed by an exit handler that runs before the offload runtime's
-  /// own teardown, while a region may still execute the image's code.
-  void *Handle = nullptr;
-
-  std::mutex LeaseLock;
-  std::condition_variable NoLeases;
-  int Leases = 0;
-  bool Unloading = false;
+  uint64_t KernelImage = 0;
 };
 
 /// Class implementing the device functionalities for GenELF64.
@@ -209,11 +178,14 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
 
   /// Unload the binary image.
   Error unloadBinaryImpl(DeviceImageTy *Image) override {
-    auto Elf = reinterpret_cast<GenELF64DeviceImageTy *>(Image);
+    if (GroupRoot::inForkChild())
+      return Plugin::error(
+          ErrorCode::UNSUPPORTED,
+          "CPU-group devices are not available in a child process before exec");
+    auto Elf = static_cast<GenELF64DeviceImageTy *>(Image);
     // Wait for launches still using the image, but never on a thread of a
     // group: its own region may be one of them.
-    if (Root &&
-        !Elf->waitUntilUnleased(llvm::offload::getCPUDomainDeviceNum() < 0))
+    if (Root && !Root->unloadImage(Elf->Serial))
       return Plugin::error(ErrorCode::BACKEND_FAILURE,
                            "CPU group '%s': an image in use cannot be "
                            "unloaded from a thread of a CPU group",
@@ -292,6 +264,15 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
       return Plugin::error(ErrorCode::INVALID_BINARY,
                            "failed to load target image: %s",
                            Msg ? Msg : "unknown error");
+    }
+    if (Root) {
+      Image->Serial = Root->registerImage();
+      if (!Image->Serial) {
+        dlclose(Handle);
+        Plugin.free(Image);
+        return Plugin::error(ErrorCode::BACKEND_FAILURE,
+                             "cannot register CPU group image");
+      }
     }
     Image->setHandle(Handle);
 
@@ -777,10 +758,11 @@ private:
     CPUGroups = std::move(*GroupsOrErr);
     // After fork() group devices refuse in the child until it calls exec;
     // the handler only sets a flag, so it touches no lock.
-    static std::once_flag AtFork;
-    std::call_once(AtFork, [] {
-      pthread_atfork(nullptr, nullptr, [] { GroupRoot::enterForkChild(); });
-    });
+    static const int AtFork =
+        pthread_atfork(nullptr, nullptr, [] { GroupRoot::enterForkChild(); });
+    if (AtFork)
+      return Plugin::error(ErrorCode::BACKEND_FAILURE, "pthread_atfork: %s",
+                           strerror(AtFork));
     return Plugin::success();
 #endif
   }
@@ -931,29 +913,28 @@ cpugroups::RootOps GenELF64DeviceTy::rootOps() const {
 
 Error GenELF64KernelTy::launchOn(GenericDeviceTy &GenericDevice,
                                  void **Args) const {
-  GroupRoot *Root = static_cast<GenELF64DeviceTy &>(GenericDevice).getRoot();
-  if (!Root) {
-    Func(Args);
-    return Plugin::success();
-  }
   // In a fork child even the lease lock may be held by a thread that does not
   // exist there.
   if (GroupRoot::inForkChild())
     return Plugin::error(ErrorCode::UNSUPPORTED,
                          "CPU-group devices are not available in a child "
                          "process before exec");
-  auto *Image = static_cast<GenELF64DeviceImageTy *>(KernelImage);
-  if (!Image || !Image->acquireLease())
-    return Plugin::error(ErrorCode::INVALID_BINARY,
-                         "the image of kernel %s is being unloaded", getName());
-  std::string Msg = Root->launch(Func, Args);
-  Image->releaseLease();
+  GroupRoot *Root = static_cast<GenELF64DeviceTy &>(GenericDevice).getRoot();
+  if (!Root) {
+    Func(Args);
+    return Plugin::success();
+  }
+  std::string Msg = Root->launch(Func, Args, KernelImage);
   if (!Msg.empty())
     return Plugin::error(ErrorCode::BACKEND_FAILURE, "%s", Msg.c_str());
   return Plugin::success();
 }
 
 Error GenELF64DeviceTy::checkImageBeforeLoad(StringRef Image) {
+  if (GroupRoot::inForkChild())
+    return Plugin::error(
+        ErrorCode::UNSUPPORTED,
+        "CPU-group devices are not available in a child process before exec");
   if (!Group)
     return Plugin::success();
   switch (identify_magic(Image)) {

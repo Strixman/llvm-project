@@ -103,13 +103,22 @@ struct Fake {
   }
 };
 
+struct TestRoot : GroupRoot {
+  using GroupRoot::GroupRoot;
+  using GroupRoot::launch;
+  uint64_t Image = registerImage();
+  std::string launch(void (*Func)(void **), void **Args) {
+    return GroupRoot::launch(Func, Args, Image);
+  }
+};
+
 std::atomic<int> OnRoot{0};
 void work(void **) { OnRoot += FakeDomain >= 0; }
 void recordRoot(void **Args) { *static_cast<int *>(Args[0]) = FakeDomain; }
 
 TEST(RootQueue, RunsOnTheRootAndStops) {
   Fake F;
-  GroupRoot R(F.Group, "uid", F.ops());
+  TestRoot R(F.Group, "uid", F.ops());
   int Seen = -1;
   void *Args[] = {&Seen};
   EXPECT_EQ(R.launch(recordRoot, Args), "");
@@ -124,7 +133,7 @@ TEST(RootQueue, RunsOnTheRootAndStops) {
 
 TEST(RootQueue, OneStarterForConcurrentFirstLaunches) {
   Fake F;
-  GroupRoot R(F.Group, "uid", F.ops());
+  TestRoot R(F.Group, "uid", F.ops());
   std::vector<std::thread> T;
   std::atomic<int> Ok{0};
   Latch Go;
@@ -146,7 +155,7 @@ TEST(RootQueue, OneStarterForConcurrentFirstLaunches) {
 TEST(RootQueue, FailedIsFinalAndKeepsItsMessage) {
   Fake F;
   F.EnterResult = 2;
-  GroupRoot R(F.Group, "uid", F.ops());
+  TestRoot R(F.Group, "uid", F.ops());
   std::string First = R.launch(work, nullptr);
   EXPECT_NE(First.find("could not bind its root to CPUs 0 (error 2)"),
             std::string::npos)
@@ -161,7 +170,7 @@ TEST(RootQueue, FailedIsFinalAndKeepsItsMessage) {
 TEST(RootQueue, CreateFailureFailsTheDevice) {
   Fake F;
   F.CreateError = EAGAIN;
-  GroupRoot R(F.Group, "uid", F.ops());
+  TestRoot R(F.Group, "uid", F.ops());
   std::string Msg = R.launch(work, nullptr);
   EXPECT_NE(Msg.find(strerror(EAGAIN)), std::string::npos) << Msg;
   EXPECT_EQ(R.launch(work, nullptr), Msg);
@@ -172,7 +181,7 @@ TEST(RootQueue, LookupAnswersAreChecked) {
   auto Try = [](auto Change) {
     Fake F;
     Change(F);
-    GroupRoot R(F.Group, "uid", F.ops());
+    TestRoot R(F.Group, "uid", F.ops());
     std::string Msg = R.launch(work, nullptr);
     EXPECT_TRUE(R.stop());
     EXPECT_EQ(F.Creates, 0);
@@ -191,15 +200,17 @@ TEST(RootQueue, LookupAnswersAreChecked) {
 TEST(RootQueue, ReadyNeverPrecedesTheRecordedHandle) {
   Fake F;
   GroupRoot *Root = nullptr;
+  Latch Reported;
   std::atomic<bool> SawReadyEarly{false};
   F.Hook = [&](RootStep S) {
+    if (S == RootStep::RootReported)
+      Reported.open();
     if (S != RootStep::StarterRecords)
       return;
-    // Give the root time to report; it must not publish Ready alone.
-    std::this_thread::sleep_for(50ms);
+    EXPECT_TRUE(Reported.wait());
     SawReadyEarly = Root->state() != GroupRoot::State::Starting;
   };
-  GroupRoot R(F.Group, "uid", F.ops());
+  TestRoot R(F.Group, "uid", F.ops());
   Root = &R;
   EXPECT_EQ(R.launch(work, nullptr), "");
   EXPECT_FALSE(SawReadyEarly);
@@ -209,18 +220,21 @@ TEST(RootQueue, ReadyNeverPrecedesTheRecordedHandle) {
 TEST(RootQueue, StopperWaitsForStartingAfterTheRootReturned) {
   Fake F;
   F.EnterResult = 2; // the root returns at once
-  Latch StopStarted;
+  Latch StopStarted, Reported;
   std::atomic<bool> StopperReturned{false}, ReturnedEarly{false};
   F.Hook = [&](RootStep S) {
+    if (S == RootStep::RootReported)
+      Reported.open();
     if (S == RootStep::StopClosed)
       StopStarted.open();
     if (S == RootStep::StarterRecords) {
+      EXPECT_TRUE(Reported.wait());
       EXPECT_TRUE(StopStarted.wait());
       std::this_thread::sleep_for(50ms);
       ReturnedEarly = StopperReturned.load();
     }
   };
-  GroupRoot R(F.Group, "uid", F.ops());
+  TestRoot R(F.Group, "uid", F.ops());
   std::thread Launcher([&] { EXPECT_NE(R.launch(work, nullptr), ""); });
   while (F.Creates == 0)
     std::this_thread::yield();
@@ -242,7 +256,7 @@ TEST(RootQueue, BlockedLookupDuringStop) {
       EXPECT_TRUE(Release.wait());
     }
   };
-  auto *R = new GroupRoot(F.Group, "uid", F.ops());
+  auto *R = new TestRoot(F.Group, "uid", F.ops());
   std::string Msg;
   std::thread Caller([&] { Msg = R->launch(work, nullptr); });
   ASSERT_TRUE(InLookup.wait());
@@ -264,7 +278,7 @@ TEST(RootQueue, BlockedLookupDuringStop) {
 
 TEST(RootQueue, RefusedCallerAndLateStarter) {
   Fake F;
-  auto *R = new GroupRoot(F.Group, "uid", F.ops());
+  auto *R = new TestRoot(F.Group, "uid", F.ops());
   EXPECT_TRUE(R->stop());
   EXPECT_NE(R->launch(work, nullptr).find("shutting down"), std::string::npos);
   delete R;
@@ -277,7 +291,7 @@ TEST(RootQueue, RefusedCallerAndLateStarter) {
       EXPECT_TRUE(Continue.wait());
     }
   };
-  R = new GroupRoot(G.Group, "uid", G.ops());
+  R = new TestRoot(G.Group, "uid", G.ops());
   std::string Msg;
   std::thread Caller([&] { Msg = R->launch(work, nullptr); });
   ASSERT_TRUE(Created.wait());
@@ -298,7 +312,7 @@ TEST(RootQueue, StopDrainsAcceptedJobs) {
     if (S == RootStep::Submitted)
       ++Submitted;
   };
-  GroupRoot R(F.Group, "uid", F.ops());
+  TestRoot R(F.Group, "uid", F.ops());
   static Latch *Gate;
   static Latch *Started;
   Gate = &Release;
@@ -339,7 +353,7 @@ TEST(RootQueue, SubmitterMayDestroyItsJobAfterDone) {
     if (S == RootStep::DoneStored)
       std::this_thread::yield();
   };
-  GroupRoot R(F.Group, "uid", F.ops());
+  TestRoot R(F.Group, "uid", F.ops());
   std::vector<std::thread> T;
   for (int I = 0; I < 2; ++I)
     T.emplace_back([&] {
@@ -365,7 +379,7 @@ TEST(RootQueue, ConcurrentStopsWaitForOneJoin) {
       EXPECT_TRUE(Release.wait());
     }
   };
-  GroupRoot R(F.Group, "uid", F.ops());
+  TestRoot R(F.Group, "uid", F.ops());
   EXPECT_EQ(R.launch(work, nullptr), "");
   std::thread First([&] { EXPECT_TRUE(R.stop()); });
   EXPECT_TRUE(Joining.wait());
@@ -385,7 +399,7 @@ TEST(RootQueue, UnrepresentableStackSize) {
   Fake F;
   auto Ops = F.ops();
   Ops.StackSize = [] { return SIZE_MAX; };
-  GroupRoot R(F.Group, "uid", std::move(Ops));
+  TestRoot R(F.Group, "uid", std::move(Ops));
   EXPECT_NE(R.launch(work, nullptr).find("overflow"), std::string::npos);
   EXPECT_EQ(F.Creates, 0);
   EXPECT_TRUE(R.stop());
@@ -405,7 +419,7 @@ TEST(RootQueue, ErrorsAfterCreationPreventSubmission) {
       int Rc = pthread_attr_destroy(Attr);
       return Failure == 2 ? EINVAL : Rc;
     };
-    GroupRoot R(F.Group, "uid", std::move(Ops));
+    TestRoot R(F.Group, "uid", std::move(Ops));
     std::string Msg = R.launch(work, nullptr);
     EXPECT_NE(
         Msg.find(Failure == 2 ? "pthread_attr_destroy" : "pthread_sigmask"),
@@ -418,11 +432,104 @@ TEST(RootQueue, ErrorsAfterCreationPreventSubmission) {
   }
 }
 
+TEST(RootQueue, StopWaitsForCallerAtLease) {
+  Fake F;
+  Latch Leased, Resume, Closed, Stopped;
+  F.Hook = [&](RootStep S) {
+    if (S == RootStep::Leased) {
+      Leased.open();
+      EXPECT_TRUE(Resume.wait());
+    }
+    if (S == RootStep::StopClosed)
+      Closed.open();
+  };
+  TestRoot R(F.Group, "uid", F.ops());
+  std::thread T([&] { EXPECT_NE(R.launch(work, nullptr), ""); });
+  EXPECT_TRUE(Leased.wait());
+  std::thread Stop([&] {
+    EXPECT_TRUE(R.stop());
+    Stopped.open();
+  });
+  EXPECT_TRUE(Closed.wait());
+  EXPECT_FALSE(Stopped.wait(100ms));
+  Resume.open();
+  T.join();
+  Stop.join();
+  EXPECT_TRUE(R.unloadImage(R.Image));
+}
+
+TEST(RootQueue, ImageLeaseAcrossRootStates) {
+  for (auto Step : {RootStep::LookupStart, RootStep::Elected,
+                    RootStep::RootRunning, RootStep::CallerLeaving}) {
+    Fake F;
+    Latch Paused, Resume, Closing, Unloaded;
+    F.Hook = [&](RootStep S) {
+      if (S == Step) {
+        Paused.open();
+        EXPECT_TRUE(Resume.wait());
+      }
+      if (S == RootStep::Unloading)
+        Closing.open();
+    };
+    TestRoot R(F.Group, "uid", F.ops());
+    std::thread T([&] { EXPECT_EQ(R.launch(work, nullptr), ""); });
+    EXPECT_TRUE(Paused.wait());
+    std::thread Unload([&] {
+      EXPECT_TRUE(R.unloadImage(R.Image));
+      Unloaded.open();
+    });
+    EXPECT_TRUE(Closing.wait());
+    EXPECT_FALSE(Unloaded.wait(50ms));
+    EXPECT_NE(R.launch(work, nullptr).find("being unloaded"),
+              std::string::npos);
+    Resume.open();
+    T.join();
+    Unload.join();
+    uint64_t Other = R.registerImage();
+    EXPECT_NE(Other, R.Image);
+    EXPECT_NE(R.launch(work, nullptr), "");
+    EXPECT_EQ(R.launch(work, nullptr, Other), "");
+    EXPECT_TRUE(R.unloadImage(Other));
+    EXPECT_TRUE(R.stop());
+  }
+}
+
+TEST(RootQueue, UnloadDormantAndFailed) {
+  Fake F;
+  F.EnterResult = 1;
+  TestRoot R(F.Group, "uid", F.ops());
+  EXPECT_TRUE(R.unloadImage(R.registerImage()));
+  EXPECT_EQ(R.state(), GroupRoot::State::Dormant);
+  EXPECT_NE(R.launch(work, nullptr), "");
+  EXPECT_EQ(R.state(), GroupRoot::State::Failed);
+  EXPECT_TRUE(R.unloadImage(R.Image));
+  EXPECT_TRUE(R.stop());
+}
+
+TEST(RootQueue, WorkerNeverWaitsForItsImage) {
+  Fake F;
+  TestRoot R(F.Group, "uid", F.ops());
+  void *Args[] = {&R};
+  EXPECT_EQ(R.launch(
+                [](void **Args) {
+                  auto *R = static_cast<TestRoot *>(Args[0]);
+                  std::thread Worker([&] {
+                    FakeDomain = 3;
+                    EXPECT_FALSE(R->unloadImage(R->Image));
+                  });
+                  Worker.join();
+                },
+                Args),
+            "");
+  EXPECT_NE(R.launch(work, nullptr), "");
+  EXPECT_TRUE(R.stop());
+}
+
 TEST(RootQueue, WaitPolicies) {
   for (int Us : {0, 200, -1}) {
     Fake F;
     F.WaitUs = Us;
-    GroupRoot R(F.Group, "uid", F.ops());
+    TestRoot R(F.Group, "uid", F.ops());
     for (int I = 0; I < 100; ++I)
       EXPECT_EQ(R.launch(work, nullptr), "") << Us;
     EXPECT_TRUE(R.stop());
@@ -433,8 +540,8 @@ TEST(RootQueue, GroupThreadNeverJoins) {
   Fake F;
   // Leaked on purpose: a root abandoned by a stop from a group thread keeps
   // its state, as at process exit.
-  auto *R = new GroupRoot(F.Group, "uid", F.ops());
-  static GroupRoot *Root;
+  auto *R = new TestRoot(F.Group, "uid", F.ops());
+  static TestRoot *Root;
   static int StopResult;
   Root = R;
   StopResult = -1;
@@ -444,12 +551,14 @@ TEST(RootQueue, GroupThreadNeverJoins) {
 
 TEST(RootQueue, ForkChildRefusesBeforeAnyLock) {
   Fake F;
-  GroupRoot R(F.Group, "uid", F.ops());
+  TestRoot R(F.Group, "uid", F.ops());
   EXPECT_EQ(R.launch(work, nullptr), "");
   pid_t Pid = fork();
   ASSERT_GE(Pid, 0);
   if (Pid == 0) {
     GroupRoot::enterForkChild();
+    if (R.stop() || R.registerImage() || R.unloadImage(R.Image))
+      _exit(2);
     std::string Msg = R.launch(work, nullptr);
     _exit(Msg.find("child process before exec") == std::string::npos ? 1 : 0);
   }
