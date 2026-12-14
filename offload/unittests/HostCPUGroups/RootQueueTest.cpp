@@ -352,6 +352,72 @@ TEST(RootQueue, SubmitterMayDestroyItsJobAfterDone) {
   EXPECT_TRUE(R.stop());
 }
 
+TEST(RootQueue, ConcurrentStopsWaitForOneJoin) {
+  Fake F;
+  Latch Joining, Release, SecondClosed, SecondReturned;
+  std::atomic<int> Joins{0}, Stops{0};
+  F.Hook = [&](RootStep S) {
+    if (S == RootStep::StopClosed && ++Stops == 2)
+      SecondClosed.open();
+    if (S == RootStep::StopJoining) {
+      ++Joins;
+      Joining.open();
+      EXPECT_TRUE(Release.wait());
+    }
+  };
+  GroupRoot R(F.Group, "uid", F.ops());
+  EXPECT_EQ(R.launch(work, nullptr), "");
+  std::thread First([&] { EXPECT_TRUE(R.stop()); });
+  EXPECT_TRUE(Joining.wait());
+  std::thread Second([&] {
+    EXPECT_TRUE(R.stop());
+    SecondReturned.open();
+  });
+  EXPECT_TRUE(SecondClosed.wait());
+  EXPECT_FALSE(SecondReturned.wait(100ms));
+  Release.open();
+  First.join();
+  Second.join();
+  EXPECT_EQ(Joins, 1);
+}
+
+TEST(RootQueue, UnrepresentableStackSize) {
+  Fake F;
+  auto Ops = F.ops();
+  Ops.StackSize = [] { return SIZE_MAX; };
+  GroupRoot R(F.Group, "uid", std::move(Ops));
+  EXPECT_NE(R.launch(work, nullptr).find("overflow"), std::string::npos);
+  EXPECT_EQ(F.Creates, 0);
+  EXPECT_TRUE(R.stop());
+}
+
+TEST(RootQueue, ErrorsAfterCreationPreventSubmission) {
+  for (int Failure = 0; Failure < 3; ++Failure) {
+    Fake F;
+    auto Ops = F.ops();
+    auto Creator = pthread_self();
+    Ops.RestoreMask = [&](const sigset_t *Mask) {
+      int Rc = pthread_sigmask(SIG_SETMASK, Mask, nullptr);
+      bool InCreator = pthread_equal(Creator, pthread_self());
+      return Failure == (InCreator ? 0 : 1) ? EINVAL : Rc;
+    };
+    Ops.DestroyAttr = [&](pthread_attr_t *Attr) {
+      int Rc = pthread_attr_destroy(Attr);
+      return Failure == 2 ? EINVAL : Rc;
+    };
+    GroupRoot R(F.Group, "uid", std::move(Ops));
+    std::string Msg = R.launch(work, nullptr);
+    EXPECT_NE(
+        Msg.find(Failure == 2 ? "pthread_attr_destroy" : "pthread_sigmask"),
+        std::string::npos);
+    EXPECT_NE(Msg.find(strerror(EINVAL)), std::string::npos);
+    EXPECT_EQ(R.launch(work, nullptr), Msg);
+    EXPECT_EQ(F.Runs, 0);
+    EXPECT_EQ(F.Creates, 1);
+    EXPECT_TRUE(R.stop());
+  }
+}
+
 TEST(RootQueue, WaitPolicies) {
   for (int Us : {0, 200, -1}) {
     Fake F;

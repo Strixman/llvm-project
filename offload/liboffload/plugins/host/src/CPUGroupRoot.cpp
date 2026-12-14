@@ -12,6 +12,7 @@
 #include <chrono>
 #include <climits>
 #include <cstring>
+#include <limits>
 #include <sched.h>
 #include <unistd.h>
 
@@ -97,7 +98,7 @@ GroupRoot::GroupRoot(const CPUGroup &Group, std::string Uid, RootOps Ops)
 }
 
 GroupRoot::~GroupRoot() {
-  if (Abandoned || !SyncFailure.empty())
+  if (inForkChild() || Abandoned || !SyncFailure.empty())
     return;
   pthread_cond_destroy(&JobDone);
   pthread_cond_destroy(&StateChanged);
@@ -136,9 +137,11 @@ void GroupRoot::leaveLocked() {
 void GroupRoot::publishLocked() {
   if (!HandleRecorded || !RootReported || S != State::Starting)
     return;
-  if (!StartFailure.empty())
+  if (!StartFailure.empty()) {
     fail(StartFailure);
-  else if (!RootFailure.empty())
+    // The root may already be asleep when the creator reports an error.
+    pthread_cond_signal(&Work);
+  } else if (!RootFailure.empty())
     fail(RootFailure);
   else {
     S = State::Ready;
@@ -169,11 +172,16 @@ void GroupRoot::startLocked() {
     // rounded up to whole pages.
     long Page = sysconf(_SC_PAGESIZE);
     size_t Size = std::max<size_t>(Ops.StackSize(), PTHREAD_STACK_MIN);
-    if (Page > 0)
+    if (Page <= 0)
+      Err = "cannot determine page size for the root stack";
+    else if (Size > std::numeric_limits<size_t>::max() - (Page - 1))
+      Err = "root stack size overflow";
+    else {
       Size = (Size + Page - 1) / Page * Page;
-    if (int Rc = pthread_attr_setstacksize(&Attr, Size))
-      Err = "pthread_attr_setstacksize(" + std::to_string(Size) +
-            "): " + errnoText(Rc);
+      if (int Rc = pthread_attr_setstacksize(&Attr, Size))
+        Err = "pthread_attr_setstacksize(" + std::to_string(Size) +
+              "): " + errnoText(Rc);
+    }
   }
 
   pthread_t T;
@@ -187,29 +195,29 @@ void GroupRoot::startLocked() {
       Err = "pthread_sigmask: " + errnoText(Rc);
     else {
       int CreateRc = Ops.CreateThread(&T, &Attr, rootMain, this);
-      pthread_sigmask(SIG_SETMASK, &CreatorMask, nullptr);
+      int RestoreRc = Ops.RestoreMask(&CreatorMask);
       if (CreateRc)
         Err = "CPU group '" + Group.Name +
               "': cannot create its root thread: " + errnoText(CreateRc);
-      else
+      else {
         Created = true;
+        if (RestoreRc)
+          Err = "pthread_sigmask (creator): " + errnoText(RestoreRc);
+      }
     }
   }
   if (HaveAttr)
-    pthread_attr_destroy(&Attr);
+    if (int Rc = Ops.DestroyAttr(&Attr); Rc && Err.empty())
+      Err = "pthread_attr_destroy: " + errnoText(Rc);
   hook(RootStep::Created);
-  if (Created) {
-    std::string Name = ("omp-" + Group.Name).substr(0, 15);
-    pthread_setname_np(T, Name.c_str());
-  }
   hook(RootStep::StarterRecords);
 
   pthread_mutex_lock(&Lock);
+  StartFailure = std::move(Err);
   if (Created) {
     Thread = T;
     Joinable = true;
   } else {
-    StartFailure = std::move(Err);
     RootReported = true; // no root will report
   }
   HandleRecorded = true;
@@ -235,7 +243,17 @@ void *GroupRoot::rootMain(void *Arg) {
   }
   if (Err.empty() && R.Ops.CheckRootThread)
     Err = R.Ops.CheckRootThread();
-  pthread_sigmask(SIG_SETMASK, &R.CreatorMask, nullptr);
+#ifdef __linux__
+  // Name the root itself. It may have already exited by the time the
+  // starter records its handle.
+  if (Err.empty()) {
+    std::string Name = ("omp-" + R.Group.Name).substr(0, 15);
+    if (int Rc = pthread_setname_np(pthread_self(), Name.c_str()))
+      Err = "pthread_setname_np: " + errnoText(Rc);
+  }
+#endif
+  if (int Rc = R.Ops.RestoreMask(&R.CreatorMask); Rc && Err.empty())
+    Err = "pthread_sigmask (root): " + errnoText(Rc);
   R.hook(RootStep::RootRecords);
 
   pthread_mutex_lock(&R.Lock);
@@ -244,7 +262,7 @@ void *GroupRoot::rootMain(void *Arg) {
   R.publishLocked();
   bool Failed = R.S == State::Failed || !R.RootFailure.empty();
   while (!Failed) {
-    while (R.Queue.empty() && !R.StopRequested)
+    while (R.Queue.empty() && !R.StopRequested && R.S != State::Failed)
       pthread_cond_wait(&R.Work, &R.Lock);
     if (R.Queue.empty())
       break;
@@ -383,21 +401,19 @@ std::string GroupRoot::launch(void (*Func)(void **), void **Args) {
 }
 
 bool GroupRoot::stop() {
+  if (inForkChild())
+    return false;
   if (!SyncFailure.empty())
     return true;
   Closing.store(true, std::memory_order_seq_cst);
-  // A fork child must not touch inherited locks. A group thread (the root, or
-  // a worker calling exit() inside a region) must neither wait for regions
-  // nor join a root: it would wait for itself.
-  if (inForkChild() || Ops.ThreadDeviceNum() >= 0) {
-    if (!inForkChild()) {
-      pthread_mutex_lock(&Lock);
-      StopRequested = true;
-      pthread_cond_signal(&Work);
-      pthread_cond_broadcast(&StateChanged);
-      pthread_mutex_unlock(&Lock);
-    }
+  // A worker exiting inside a region cannot wait for itself.
+  if (Ops.ThreadDeviceNum() >= 0) {
     Abandoned = true;
+    pthread_mutex_lock(&Lock);
+    StopRequested = true;
+    pthread_cond_signal(&Work);
+    pthread_cond_broadcast(&StateChanged);
+    pthread_mutex_unlock(&Lock);
     return false;
   }
   pthread_mutex_lock(&Lock);
@@ -412,19 +428,32 @@ bool GroupRoot::stop() {
   // then for what was accepted to finish and every caller to leave.
   while (S == State::Starting)
     pthread_cond_wait(&StateChanged, &Lock);
-  if (S != State::Failed)
-    S = State::Stopping;
+  // Only the elected stopper can finish the join. A second stop must
+  // not grant permission to destroy the root while that join is pending.
+  while (Joining)
+    pthread_cond_wait(&StateChanged, &Lock);
+  if (S == State::Stopped) {
+    pthread_mutex_unlock(&Lock);
+    return !Abandoned;
+  }
+  Joining = true;
+  S = State::Stopping;
   while (!Queue.empty() || Submitters ||
          Callers.load(std::memory_order_seq_cst))
     pthread_cond_wait(&StateChanged, &Lock);
-  S = State::Stopped;
-  pthread_cond_broadcast(&StateChanged);
   bool Join = Joinable;
   Joinable = false;
   pthread_mutex_unlock(&Lock);
   if (Join) {
     hook(RootStep::StopJoining);
-    pthread_join(Thread, nullptr);
+    if (pthread_join(Thread, nullptr))
+      Abandoned = true;
   }
-  return true;
+  pthread_mutex_lock(&Lock);
+  Joining = false;
+  S = State::Stopped;
+  pthread_cond_broadcast(&StateChanged);
+  bool Joined = !Abandoned;
+  pthread_mutex_unlock(&Lock);
+  return Joined;
 }

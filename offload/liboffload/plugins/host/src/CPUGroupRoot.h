@@ -76,6 +76,10 @@ struct RootOps {
       CreateThread = [](pthread_t *T, const pthread_attr_t *A,
                         void *(*F)(void *),
                         void *Arg) { return pthread_create(T, A, F, Arg); };
+  std::function<int(const sigset_t *)> RestoreMask = [](const sigset_t *Mask) {
+    return pthread_sigmask(SIG_SETMASK, Mask, nullptr);
+  };
+  std::function<int(pthread_attr_t *)> DestroyAttr = pthread_attr_destroy;
   /// Test hook; empty in the plugin.
   std::function<void(RootStep)> Hook;
 };
@@ -150,7 +154,8 @@ private:
   std::string RootFailure, StartFailure;
   std::string Failure;     // final once S == Failed
   std::string SyncFailure; // the synchronization objects could not be made
-  bool StopRequested = false, Joinable = false, Abandoned = false;
+  bool StopRequested = false, Joinable = false, Joining = false;
+  std::atomic<bool> Abandoned{false};
   pthread_t Thread;
   sigset_t CreatorMask;
   std::deque<Job *> Queue;
