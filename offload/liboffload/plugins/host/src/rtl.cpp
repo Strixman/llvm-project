@@ -11,9 +11,13 @@
 //===----------------------------------------------------------------------===//
 
 #include <cassert>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
+#include <mutex>
+#include <pthread.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +28,7 @@
 
 #include "CPUGroupISA.h"
 #include "CPUGroupPlatform.h"
+#include "CPUGroupRoot.h"
 #include "CPUGroups.h"
 #include "GlobalHandler.h"
 #include "OffloadAPI.h"
@@ -45,6 +50,7 @@
 
 using namespace llvm::offload::debug;
 using llvm::offload::plugin::cpugroups::CPUGroup;
+using llvm::offload::plugin::cpugroups::GroupRoot;
 
 namespace llvm {
 namespace offload {
@@ -79,8 +85,9 @@ struct GenELF64KernelTy : public GenericKernelTy {
       return Plugin::error(ErrorCode::INVALID_BINARY,
                            "invalid function for kernel %s", getName());
 
-    // Save the function pointer.
+    // Save the function pointer, and the image a launch keeps loaded.
     Func = reinterpret_cast<KernelTy *>(Global.getPtr());
+    KernelImage = &Image;
 
     return Plugin::success();
   }
@@ -97,8 +104,7 @@ struct GenELF64KernelTy : public GenericKernelTy {
                            "cooperative kernel launch not supported for host");
     // TODO: The data will need to be copied locally if we ever support
     //       asynchronous kernel launches in the host interface.
-    Func(LaunchArgs.Args);
-    return Plugin::success();
+    return launchOn(GenericDevice, LaunchArgs.Args);
   }
 
   /// Return maximum block size for maximum occupancy
@@ -110,11 +116,16 @@ struct GenELF64KernelTy : public GenericKernelTy {
   }
 
 private:
+  /// Run the kernel on the launching thread, or on a CPU group's root.
+  Error launchOn(GenericDeviceTy &GenericDevice, void **Args) const;
+
   /// Host kernel arguments are defined as an array of pointers, one per
   /// argument, each pointing to that argument's storage.
   using KernelTy = void(void **);
   /// The kernel function to execute.
   KernelTy *Func;
+  /// The image that holds Func.
+  DeviceImageTy *KernelImage = nullptr;
 };
 
 /// Class implementing the GenELF64 device images properties.
@@ -128,12 +139,43 @@ struct GenELF64DeviceImageTy : public DeviceImageTy {
   void *getHandle() const { return Handle; }
   void setHandle(void *H) { Handle = H; }
 
+  /// A launch on a CPU group holds a lease on its image from launch entry
+  /// until the region ended, so the image cannot be unloaded under a queued
+  /// or running region. Refused once unloading began.
+  bool acquireLease() {
+    std::lock_guard<std::mutex> G(LeaseLock);
+    if (Unloading)
+      return false;
+    ++Leases;
+    return true;
+  }
+  void releaseLease() {
+    std::lock_guard<std::mutex> G(LeaseLock);
+    if (--Leases == 0)
+      NoLeases.notify_all();
+  }
+  /// Refuse new leases and wait until none is held. With Wait false (on a
+  /// group thread, which could be waiting for itself) fail instead.
+  bool waitUntilUnleased(bool Wait) {
+    std::unique_lock<std::mutex> G(LeaseLock);
+    Unloading = true;
+    if (!Wait)
+      return Leases == 0;
+    NoLeases.wait(G, [&] { return Leases == 0; });
+    return true;
+  }
+
 private:
   /// The image's handle from dlopen. The plugin owns it, so the image stays
   /// mapped until unloadBinaryImpl: a handle kept in a process-wide set would
   /// be closed by an exit handler that runs before the offload runtime's
   /// own teardown, while a region may still execute the image's code.
   void *Handle = nullptr;
+
+  std::mutex LeaseLock;
+  std::condition_variable NoLeases;
+  int Leases = 0;
+  bool Unloading = false;
 };
 
 /// Class implementing the device functionalities for GenELF64.
@@ -150,10 +192,15 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
   /// names the group.
   Error initImpl(GenericPluginTy &Plugin,
                  GenericProfilerTy *ProfilerPtr) override {
-    if (Group)
+    if (Group) {
       setDeviceUidFromVendorUid("cpugroup-" + Group->Name);
+      Root = std::make_unique<GroupRoot>(*Group, getDeviceUid(), rootOps());
+    }
     return Plugin::success();
   }
+
+  /// The root of this device's CPU group, or null for a stock host device.
+  GroupRoot *getRoot() const { return Root.get(); }
 
   /// CPU-group devices run only ELF images, and only images their CPUs and
   /// the CPUs that load them can run: a bitcode image would be compiled and
@@ -163,6 +210,14 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
   /// Unload the binary image.
   Error unloadBinaryImpl(DeviceImageTy *Image) override {
     auto Elf = reinterpret_cast<GenELF64DeviceImageTy *>(Image);
+    // Wait for launches still using the image, but never on a thread of a
+    // group: its own region may be one of them.
+    if (Root &&
+        !Elf->waitUntilUnleased(llvm::offload::getCPUDomainDeviceNum() < 0))
+      return Plugin::error(ErrorCode::BACKEND_FAILURE,
+                           "CPU group '%s': an image in use cannot be "
+                           "unloaded from a thread of a CPU group",
+                           Group->Name.c_str());
     int Rc = Elf->getHandle() ? dlclose(Elf->getHandle()) : 0;
     const char *Msg = Rc ? dlerror() : nullptr;
     Plugin.free(Elf);
@@ -173,8 +228,14 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     return Plugin::success();
   }
 
-  /// Deinitialize the device, which is a no-op
-  Error deinitImpl() override { return Plugin::success(); }
+  /// Deinitialize the device: stop its group's root, if any. From a thread
+  /// of a group the root is left running, never joined.
+  Error deinitImpl() override {
+    if (Root && !Root->stop())
+      (void)Root.release();
+    Root.reset();
+    return Plugin::success();
+  }
 
   /// See GenericDeviceTy::getComputeUnitKind().
   std::string getComputeUnitKind() const override { return "generic-64bit"; }
@@ -456,8 +517,11 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
   }
 
 private:
+  cpugroups::RootOps rootOps() const;
+
   /// The CPU group this device runs on, or null for a stock host device.
   const CPUGroup *Group;
+  std::unique_ptr<GroupRoot> Root;
 
   /// Grid values for Generic ELF64 plugins.
   static constexpr llvm::omp::GV GenELF64GridValues = {
@@ -711,6 +775,12 @@ private:
     }
 #endif
     CPUGroups = std::move(*GroupsOrErr);
+    // After fork() group devices refuse in the child until it calls exec;
+    // the handler only sets a flag, so it touches no lock.
+    static std::once_flag AtFork;
+    std::call_once(AtFork, [] {
+      pthread_atfork(nullptr, nullptr, [] { GroupRoot::enterForkChild(); });
+    });
     return Plugin::success();
 #endif
   }
@@ -804,6 +874,84 @@ private:
 #endif
 #endif
 };
+
+cpugroups::RootOps GenELF64DeviceTy::rootOps() const {
+  const kmp_cpu_domain_interface_t &T = *getCPUDomainInterface();
+  cpugroups::RootOps Ops;
+  Ops.Prepare = [&T] { return T.prepare(); };
+  Ops.Enter = [&T](int Num, const int *CPUs, int N, const unsigned char *A) {
+    return T.enter(Num, CPUs, N, A);
+  };
+  Ops.Run = [&T](void (*Fn)(void *), void *Arg) { return T.run(Fn, Arg); };
+  Ops.ThreadDeviceNum = [&T] { return T.thread_device_num(); };
+  Ops.WaitTimeUs = [&T] { return T.wait_time_us(); };
+  Ops.StackSize = [&T] { return T.stack_size(); };
+  // libomptarget owns device numbers. The plugin is also linked into
+  // libraries without these entry points, so they are found at run time;
+  // group init already checked that the lookup resolves.
+  using FromUidTy = int (*)(const char *);
+  using ToUidTy = const char *(*)(int);
+  using CountTy = int (*)();
+  if (auto F = reinterpret_cast<FromUidTy>(
+          dlsym(RTLD_DEFAULT, "omp_get_device_from_uid")))
+    Ops.DeviceFromUid = F;
+  if (auto F = reinterpret_cast<ToUidTy>(
+          dlsym(RTLD_DEFAULT, "omp_get_uid_from_device")))
+    Ops.UidFromDevice = F;
+  if (auto F =
+          reinterpret_cast<CountTy>(dlsym(RTLD_DEFAULT, "omp_get_num_devices")))
+    Ops.NumDevices = F;
+  if (auto F = reinterpret_cast<CountTy>(
+          dlsym(RTLD_DEFAULT, "omp_get_initial_device")))
+    Ops.InitialDevice = F;
+  const CPUGroup &G = *Group;
+  Ops.PrepareRootThread = [&G]() -> std::string {
+    if (auto Err = cpugroups::platformPrepareRootThread(G))
+      return "CPU group '" + G.Name + "': " + toString(std::move(Err));
+    return "";
+  };
+#if defined(__riscv) && defined(__linux__)
+  // A platform that knows the group's vector length is checked against the
+  // root, once it runs on the group's CPUs, before any region.
+  Ops.CheckRootThread = [&G]() -> std::string {
+    std::optional<unsigned> Expected = cpugroups::platformVectorBits(G);
+    if (!Expected)
+      return "";
+    unsigned long VLenB;
+    asm volatile("csrr %0, 0xc22" : "=r"(VLenB));
+    if (VLenB * 8 == *Expected)
+      return "";
+    return "CPU group '" + G.Name + "': measured VLEN " +
+           std::to_string(VLenB * 8) + ", expected " +
+           std::to_string(*Expected);
+  };
+#endif
+  return Ops;
+}
+
+Error GenELF64KernelTy::launchOn(GenericDeviceTy &GenericDevice,
+                                 void **Args) const {
+  GroupRoot *Root = static_cast<GenELF64DeviceTy &>(GenericDevice).getRoot();
+  if (!Root) {
+    Func(Args);
+    return Plugin::success();
+  }
+  // In a fork child even the lease lock may be held by a thread that does not
+  // exist there.
+  if (GroupRoot::inForkChild())
+    return Plugin::error(ErrorCode::UNSUPPORTED,
+                         "CPU-group devices are not available in a child "
+                         "process before exec");
+  auto *Image = static_cast<GenELF64DeviceImageTy *>(KernelImage);
+  if (!Image || !Image->acquireLease())
+    return Plugin::error(ErrorCode::INVALID_BINARY,
+                         "the image of kernel %s is being unloaded", getName());
+  std::string Msg = Root->launch(Func, Args);
+  Image->releaseLease();
+  if (!Msg.empty())
+    return Plugin::error(ErrorCode::BACKEND_FAILURE, "%s", Msg.c_str());
+  return Plugin::success();
+}
 
 Error GenELF64DeviceTy::checkImageBeforeLoad(StringRef Image) {
   if (!Group)

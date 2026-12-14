@@ -1,0 +1,430 @@
+//===- CPUGroupRoot.cpp - The root thread of a CPU-group device -*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "CPUGroupRoot.h"
+
+#include <algorithm>
+#include <chrono>
+#include <climits>
+#include <cstring>
+#include <sched.h>
+#include <unistd.h>
+
+using namespace llvm::offload::plugin::cpugroups;
+
+namespace {
+std::atomic<bool> ForkChild{false};
+
+void cpuRelax() {
+#if defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  asm volatile("yield");
+#elif defined(__riscv)
+  // PAUSE is a FENCE hint, so this is valid on CPUs without Zihintpause.
+  asm volatile(".insn i 0x0f, 0, x0, x0, 0x010");
+#endif
+}
+
+std::string errnoText(int Err) {
+  char Buf[128];
+  // GNU strerror_r may return a static string instead of filling Buf.
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+  return strerror_r(Err, Buf, sizeof(Buf));
+#else
+  return strerror_r(Err, Buf, sizeof(Buf)) ? "error " + std::to_string(Err)
+                                           : std::string(Buf);
+#endif
+}
+
+std::string cpuList(const std::vector<int> &CPUs) {
+  std::string S;
+  for (int CPU : CPUs)
+    S += (S.empty() ? "" : ",") + std::to_string(CPU);
+  return S;
+}
+} // namespace
+
+int GroupRoot::lookupDeviceNum(const RootOps &Ops, const std::string &Uid,
+                               std::string &Msg) {
+  if (!Ops.DeviceFromUid || !Ops.UidFromDevice || !Ops.NumDevices ||
+      !Ops.InitialDevice) {
+    Msg = "libomptarget's device lookup is not available";
+    return -1;
+  }
+  int N = Ops.DeviceFromUid(Uid.c_str());
+  if (N < 0 || N >= Ops.NumDevices() || N == Ops.InitialDevice()) {
+    Msg =
+        "no device number for UID " + Uid + " (got " + std::to_string(N) + ")";
+    return -1;
+  }
+  const char *Back = Ops.UidFromDevice(N);
+  if (!Back || Uid != Back) {
+    Msg = "device " + std::to_string(N) + " has UID " +
+          (Back ? Back : "(none)") + ", not " + Uid;
+    return -1;
+  }
+  return N;
+}
+
+void GroupRoot::enterForkChild() {
+  ForkChild.store(true, std::memory_order_relaxed);
+}
+bool GroupRoot::inForkChild() {
+  return ForkChild.load(std::memory_order_relaxed);
+}
+
+GroupRoot::GroupRoot(const CPUGroup &Group, std::string Uid, RootOps Ops)
+    : Group(Group), Uid(std::move(Uid)), Ops(std::move(Ops)) {
+  int Rc = pthread_mutex_init(&Lock, nullptr);
+  if (!Rc)
+    Rc = pthread_cond_init(&Work, nullptr);
+  if (!Rc)
+    Rc = pthread_cond_init(&StateChanged, nullptr);
+  if (!Rc)
+    Rc = pthread_cond_init(&JobDone, nullptr);
+  if (Rc) {
+    // Leak whatever was created: nothing below uses the objects then.
+    SyncFailure =
+        "CPU group '" + Group.Name +
+        "': cannot create its synchronization objects: " + errnoText(Rc);
+  }
+}
+
+GroupRoot::~GroupRoot() {
+  if (Abandoned || !SyncFailure.empty())
+    return;
+  pthread_cond_destroy(&JobDone);
+  pthread_cond_destroy(&StateChanged);
+  pthread_cond_destroy(&Work);
+  pthread_mutex_destroy(&Lock);
+}
+
+GroupRoot::State GroupRoot::state() {
+  pthread_mutex_lock(&Lock);
+  State Result = S;
+  pthread_mutex_unlock(&Lock);
+  return Result;
+}
+
+int GroupRoot::deviceNum() {
+  pthread_mutex_lock(&Lock);
+  int Result = DeviceNumKnown ? DeviceNum : -1;
+  pthread_mutex_unlock(&Lock);
+  return Result;
+}
+
+void GroupRoot::fail(std::string Msg) {
+  S = State::Failed;
+  Failure = std::move(Msg);
+  pthread_cond_broadcast(&StateChanged);
+}
+
+void GroupRoot::leaveLocked() {
+  Callers.fetch_sub(1, std::memory_order_seq_cst);
+  if (Closing.load(std::memory_order_seq_cst))
+    pthread_cond_broadcast(&StateChanged);
+}
+
+// Starting ends only when both the starter and the root have recorded their
+// part, so Ready never precedes a recorded handle. The first failure wins.
+void GroupRoot::publishLocked() {
+  if (!HandleRecorded || !RootReported || S != State::Starting)
+    return;
+  if (!StartFailure.empty())
+    fail(StartFailure);
+  else if (!RootFailure.empty())
+    fail(RootFailure);
+  else {
+    S = State::Ready;
+    pthread_cond_broadcast(&StateChanged);
+  }
+}
+
+// Called with Lock held and S == Starting by the elected starter; returns
+// with Lock held.
+void GroupRoot::startLocked() {
+  pthread_mutex_unlock(&Lock);
+  hook(RootStep::Elected);
+  std::string Err;
+  if (int Rc = Ops.Prepare())
+    Err = "CPU group '" + Group.Name + "': libomp refused to prepare (" +
+          std::to_string(Rc) + ")";
+
+  pthread_attr_t Attr;
+  bool HaveAttr = false;
+  if (Err.empty()) {
+    if (int Rc = pthread_attr_init(&Attr))
+      Err = "pthread_attr_init: " + errnoText(Rc);
+    else
+      HaveAttr = true;
+  }
+  if (Err.empty()) {
+    // The root's stack follows OMP_STACKSIZE, at least PTHREAD_STACK_MIN,
+    // rounded up to whole pages.
+    long Page = sysconf(_SC_PAGESIZE);
+    size_t Size = std::max<size_t>(Ops.StackSize(), PTHREAD_STACK_MIN);
+    if (Page > 0)
+      Size = (Size + Page - 1) / Page * Page;
+    if (int Rc = pthread_attr_setstacksize(&Attr, Size))
+      Err = "pthread_attr_setstacksize(" + std::to_string(Size) +
+            "): " + errnoText(Rc);
+  }
+
+  pthread_t T;
+  bool Created = false;
+  if (Err.empty()) {
+    // The root starts with every signal blocked and restores this mask
+    // itself before any region, so no worker inherits a blocked mask.
+    sigset_t All;
+    sigfillset(&All);
+    if (int Rc = pthread_sigmask(SIG_SETMASK, &All, &CreatorMask))
+      Err = "pthread_sigmask: " + errnoText(Rc);
+    else {
+      int CreateRc = Ops.CreateThread(&T, &Attr, rootMain, this);
+      pthread_sigmask(SIG_SETMASK, &CreatorMask, nullptr);
+      if (CreateRc)
+        Err = "CPU group '" + Group.Name +
+              "': cannot create its root thread: " + errnoText(CreateRc);
+      else
+        Created = true;
+    }
+  }
+  if (HaveAttr)
+    pthread_attr_destroy(&Attr);
+  hook(RootStep::Created);
+  if (Created) {
+    std::string Name = ("omp-" + Group.Name).substr(0, 15);
+    pthread_setname_np(T, Name.c_str());
+  }
+  hook(RootStep::StarterRecords);
+
+  pthread_mutex_lock(&Lock);
+  if (Created) {
+    Thread = T;
+    Joinable = true;
+  } else {
+    StartFailure = std::move(Err);
+    RootReported = true; // no root will report
+  }
+  HandleRecorded = true;
+  publishLocked();
+}
+
+void *GroupRoot::rootMain(void *Arg) {
+  GroupRoot &R = *static_cast<GroupRoot *>(Arg);
+  R.hook(RootStep::RootStarted);
+  std::string Err;
+  if (R.Ops.PrepareRootThread)
+    Err = R.Ops.PrepareRootThread();
+  if (Err.empty()) {
+    // DeviceNum was stored under Lock before the starter was elected;
+    // pthread_create orders it before this read.
+    int Rc = R.Ops.Enter(R.DeviceNum, R.Group.CPUs.data(),
+                         static_cast<int>(R.Group.CPUs.size()),
+                         R.Group.Admitted.data());
+    if (Rc)
+      Err = "CPU group '" + R.Group.Name + "': libomp could not bind its " +
+            "root to CPUs " + cpuList(R.Group.CPUs) + " (error " +
+            std::to_string(Rc) + ")";
+  }
+  if (Err.empty() && R.Ops.CheckRootThread)
+    Err = R.Ops.CheckRootThread();
+  pthread_sigmask(SIG_SETMASK, &R.CreatorMask, nullptr);
+  R.hook(RootStep::RootRecords);
+
+  pthread_mutex_lock(&R.Lock);
+  R.RootFailure = std::move(Err);
+  R.RootReported = true;
+  R.publishLocked();
+  bool Failed = R.S == State::Failed || !R.RootFailure.empty();
+  while (!Failed) {
+    while (R.Queue.empty() && !R.StopRequested)
+      pthread_cond_wait(&R.Work, &R.Lock);
+    if (R.Queue.empty())
+      break;
+    Job *J = R.Queue.front();
+    R.Queue.pop_front();
+    pthread_mutex_unlock(&R.Lock);
+    R.hook(RootStep::RootRunning);
+    int Rc = R.Ops.Run(runJob, J);
+    pthread_mutex_lock(&R.Lock);
+    J->Result = Rc;
+    // Done is the last access to the job: its submitter may destroy it as
+    // soon as it sees Done.
+    J->Done.store(true, std::memory_order_release);
+    pthread_cond_broadcast(&R.JobDone);
+    pthread_mutex_unlock(&R.Lock);
+    R.hook(RootStep::DoneStored);
+    pthread_mutex_lock(&R.Lock);
+  }
+  pthread_mutex_unlock(&R.Lock);
+  return nullptr;
+}
+
+void GroupRoot::runJob(void *Arg) {
+  Job *J = static_cast<Job *>(Arg);
+  J->Func(J->Args);
+}
+
+void GroupRoot::waitDone(Job &J) {
+  // Spin for the OpenMP wait time (0: passive, -1: infinite), then sleep.
+  int Us = Ops.WaitTimeUs ? Ops.WaitTimeUs() : 0;
+  if (Us != 0) {
+    auto Start = std::chrono::steady_clock::now();
+    for (unsigned Spins = 1; !J.Done.load(std::memory_order_acquire); ++Spins) {
+      if ((Spins & 1023) == 0) {
+        if (Us > 0 && std::chrono::steady_clock::now() - Start >=
+                          std::chrono::microseconds(Us))
+          break;
+        sched_yield();
+      }
+      cpuRelax();
+    }
+  }
+  if (J.Done.load(std::memory_order_acquire))
+    return;
+  pthread_mutex_lock(&Lock);
+  while (!J.Done.load(std::memory_order_acquire))
+    pthread_cond_wait(&JobDone, &Lock);
+  pthread_mutex_unlock(&Lock);
+}
+
+std::string GroupRoot::launch(void (*Func)(void **), void **Args) {
+  // A fork child may have inherited Lock in any state; touch nothing.
+  if (inForkChild())
+    return "CPU-group devices are not available in a child process before "
+           "exec";
+  if (!SyncFailure.empty())
+    return SyncFailure;
+  // Either a stopper sees this caller, or this caller sees the stopper.
+  Callers.fetch_add(1, std::memory_order_seq_cst);
+  auto Refuse = [&](std::string Msg) {
+    leaveLocked();
+    pthread_mutex_unlock(&Lock);
+    return Msg;
+  };
+  std::string Closed = "CPU group '" + Group.Name + "' is shutting down";
+  if (Closing.load(std::memory_order_seq_cst)) {
+    pthread_mutex_lock(&Lock);
+    return Refuse(Closed);
+  }
+  if (Ops.ThreadDeviceNum() >= 0) {
+    pthread_mutex_lock(&Lock);
+    return Refuse("target construct reached from inside a CPU-group device "
+                  "region");
+  }
+
+  pthread_mutex_lock(&Lock);
+  for (;;) {
+    if (Closing.load(std::memory_order_seq_cst) || S == State::Stopping ||
+        S == State::Stopped)
+      return Refuse(Closed);
+    if (S == State::Failed)
+      return Refuse(Failure);
+    if (S == State::Ready)
+      break;
+    if (S == State::Starting) {
+      pthread_cond_wait(&StateChanged, &Lock);
+      continue;
+    }
+    // Dormant. The device number comes first, before any state change and
+    // holding no lock: the lookup takes libomptarget's device table lock.
+    if (!DeviceNumKnown) {
+      pthread_mutex_unlock(&Lock);
+      hook(RootStep::LookupStart);
+      std::string Msg;
+      int N = lookupDeviceNum(Ops, Uid, Msg);
+      pthread_mutex_lock(&Lock);
+      if (!DeviceNumKnown && S == State::Dormant) {
+        if (N < 0)
+          fail("CPU group '" + Group.Name + "': " + Msg);
+        else {
+          DeviceNum = N;
+          DeviceNumKnown = true;
+        }
+      }
+      continue;
+    }
+    S = State::Starting;
+    startLocked();
+  }
+
+  // Every refusal happened above; from here the job is accepted.
+  if (inForkChild())
+    return Refuse("CPU-group devices are not available in a child process "
+                  "before exec");
+  Job J;
+  J.Func = Func;
+  J.Args = Args;
+  ++Submitters;
+  Queue.push_back(&J);
+  pthread_cond_signal(&Work);
+  pthread_mutex_unlock(&Lock);
+  hook(RootStep::Submitted);
+
+  waitDone(J);
+  int Result = J.Result;
+
+  hook(RootStep::CallerLeaving);
+  pthread_mutex_lock(&Lock);
+  --Submitters;
+  leaveLocked();
+  pthread_mutex_unlock(&Lock);
+  if (Result)
+    return "CPU group '" + Group.Name + "': libomp could not run the region (" +
+           std::to_string(Result) + ")";
+  return "";
+}
+
+bool GroupRoot::stop() {
+  if (!SyncFailure.empty())
+    return true;
+  Closing.store(true, std::memory_order_seq_cst);
+  // A fork child must not touch inherited locks. A group thread (the root, or
+  // a worker calling exit() inside a region) must neither wait for regions
+  // nor join a root: it would wait for itself.
+  if (inForkChild() || Ops.ThreadDeviceNum() >= 0) {
+    if (!inForkChild()) {
+      pthread_mutex_lock(&Lock);
+      StopRequested = true;
+      pthread_cond_signal(&Work);
+      pthread_cond_broadcast(&StateChanged);
+      pthread_mutex_unlock(&Lock);
+    }
+    Abandoned = true;
+    return false;
+  }
+  pthread_mutex_lock(&Lock);
+  StopRequested = true;
+  pthread_cond_signal(&Work);
+  pthread_cond_broadcast(&StateChanged);
+  pthread_mutex_unlock(&Lock);
+  hook(RootStep::StopClosed);
+
+  pthread_mutex_lock(&Lock);
+  // A stopper waits for Starting to end even if the root already returned;
+  // then for what was accepted to finish and every caller to leave.
+  while (S == State::Starting)
+    pthread_cond_wait(&StateChanged, &Lock);
+  if (S != State::Failed)
+    S = State::Stopping;
+  while (!Queue.empty() || Submitters ||
+         Callers.load(std::memory_order_seq_cst))
+    pthread_cond_wait(&StateChanged, &Lock);
+  S = State::Stopped;
+  pthread_cond_broadcast(&StateChanged);
+  bool Join = Joinable;
+  Joinable = false;
+  pthread_mutex_unlock(&Lock);
+  if (Join) {
+    hook(RootStep::StopJoining);
+    pthread_join(Thread, nullptr);
+  }
+  return true;
+}

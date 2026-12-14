@@ -10,6 +10,7 @@ target_sources(LLVMOffloadPlugin.host PRIVATE
   src/rtl.cpp
   src/CPUGroups.cpp
   src/CPUGroupISA.cpp
+  src/CPUGroupRoot.cpp
   src/CPUGroupPlatformDefault.cpp)
 
 target_include_directories(LLVMOffloadPlugin.host PRIVATE
