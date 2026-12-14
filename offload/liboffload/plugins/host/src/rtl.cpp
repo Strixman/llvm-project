@@ -740,17 +740,20 @@ private:
         return false;
     void *Program = dlopen(nullptr, RTLD_NOW);
     void *ProgramMap = nullptr;
-    bool IsProgram = !Program ||
-                     dlinfo(Program, RTLD_DI_LINKMAP, &ProgramMap) != 0 ||
-                     ProgramMap == Runtime;
+    // A private static libomp can hide its fork routine from the dynamic
+    // loader. Its weak device inquiry shims may still be exported to
+    // resolve references from libomptarget, even after stripping.
+    const void *Lookup = MapOf(dlsym(RTLD_DEFAULT, "omp_get_device_from_uid"));
+    bool Valid = Program && Lookup &&
+                 dlinfo(Program, RTLD_DI_LINKMAP, &ProgramMap) == 0 &&
+                 ProgramMap != Runtime && ProgramMap != Lookup;
     if (Program)
       dlclose(Program);
-    return !IsProgram && dlsym(RTLD_DEFAULT, "omp_get_device_from_uid");
+    return Valid;
   }
 
-  /// A program that links libomp.a with lld exports none of it, so the check
-  /// above cannot see that second copy of the runtime; the program's symbol
-  /// table can, unless the program is stripped.
+  /// Also check the regular symbol table for a local copy of libomp
+  /// whose public entry points did not enter the dynamic symbol table.
   static bool programDefinesRuntime() {
     auto BufOrErr = MemoryBuffer::getFile("/proc/self/exe", /*IsText=*/false,
                                           /*RequiresNullTerminator=*/false);
