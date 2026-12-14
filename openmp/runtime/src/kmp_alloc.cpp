@@ -2654,6 +2654,41 @@ end:
 
 // Free fast memory and place it on the thread's free list if it is of
 // the correct size.
+// Push the chain head..tail of blocks owned by q_th onto q_th's sync list.
+static void __kmp_fast_free_return(kmp_info_t *q_th, int index, void *head,
+                                   void *tail) {
+  void *old_ptr = TCR_PTR(q_th->th.th_free_lists[index].th_free_list_sync);
+  /* the next pointer must be set before setting free_list to ptr to avoid
+     exposing a broken list to other threads, even for an instant. */
+  *((void **)tail) = old_ptr;
+  while (!KMP_COMPARE_AND_STORE_PTR(
+      &q_th->th.th_free_lists[index].th_free_list_sync, old_ptr, head)) {
+    KMP_CPU_PAUSE();
+    old_ptr = TCR_PTR(q_th->th.th_free_lists[index].th_free_list_sync);
+    *((void **)tail) = old_ptr;
+  }
+}
+
+// Return the blocks th has collected for other threads to their owners. th
+// must not be running: it is called when th goes into the thread pool, while
+// every owner can still exist. A pooled thread then holds no block of a
+// thread that may exit.
+void __kmp_fast_free_flush(kmp_info_t *th) {
+  for (int index = 0; index < NUM_LISTS; ++index) {
+    void *head = th->th.th_free_lists[index].th_free_list_other;
+    if (head == NULL)
+      continue;
+    kmp_mem_descr_t *dsc =
+        (kmp_mem_descr_t *)((char *)head - sizeof(kmp_mem_descr_t));
+    kmp_info_t *q_th = (kmp_info_t *)(dsc->ptr_aligned);
+    void *tail = head;
+    while (*((void **)tail) != NULL)
+      tail = *((void **)tail);
+    __kmp_fast_free_return(q_th, index, head, tail);
+    th->th.th_free_lists[index].th_free_list_other = NULL;
+  }
+}
+
 void ___kmp_fast_free(kmp_info_t *this_thr, void *ptr KMP_SRC_LOC_DECL) {
   kmp_mem_descr_t *descr;
   kmp_info_t *alloc_thr;
@@ -2691,6 +2726,10 @@ void ___kmp_fast_free(kmp_info_t *this_thr, void *ptr KMP_SRC_LOC_DECL) {
     // push block to self no-sync free list, linking previous head (LIFO)
     *((void **)ptr) = this_thr->th.th_free_lists[index].th_free_list_self;
     this_thr->th.th_free_lists[index].th_free_list_self = ptr;
+  } else if (KMP_HIDDEN_HELPER_THREAD(this_thr->th.th_info.ds.ds_gtid)) {
+    // A hidden helper thread frees blocks of threads that do not wait for it
+    // and may exit soon after: return each block to its owner at once.
+    __kmp_fast_free_return(alloc_thr, index, ptr, ptr);
   } else {
     void *head = this_thr->th.th_free_lists[index].th_free_list_other;
     if (head == NULL) {
@@ -2715,7 +2754,6 @@ void ___kmp_fast_free(kmp_info_t *this_thr, void *ptr KMP_SRC_LOC_DECL) {
         // either queue blocks owner is changing or size limit exceeded
         // return old queue to allocating thread (q_th) synchronously,
         // and start new list for alloc_thr's tasks
-        void *old_ptr;
         void *tail = head;
         void *next = *((void **)head);
         while (next != NULL) {
@@ -2731,17 +2769,7 @@ void ___kmp_fast_free(kmp_info_t *this_thr, void *ptr KMP_SRC_LOC_DECL) {
         }
         KMP_DEBUG_ASSERT(q_th != NULL);
         // push block to owner's sync free list
-        old_ptr = TCR_PTR(q_th->th.th_free_lists[index].th_free_list_sync);
-        /* the next pointer must be set before setting free_list to ptr to avoid
-           exposing a broken list to other threads, even for an instant. */
-        *((void **)tail) = old_ptr;
-
-        while (!KMP_COMPARE_AND_STORE_PTR(
-            &q_th->th.th_free_lists[index].th_free_list_sync, old_ptr, head)) {
-          KMP_CPU_PAUSE();
-          old_ptr = TCR_PTR(q_th->th.th_free_lists[index].th_free_list_sync);
-          *((void **)tail) = old_ptr;
-        }
+        __kmp_fast_free_return(q_th, index, head, tail);
 
         // start new list of not-selt tasks
         this_thr->th.th_free_lists[index].th_free_list_other = ptr;

@@ -4173,6 +4173,20 @@ static int __kmp_reset_root(int gtid, kmp_root_t *root) {
 
 void __kmp_unregister_root_current_thread(int gtid) {
   KA_TRACE(1, ("__kmp_unregister_root_current_thread: enter T#%d\n", gtid));
+  // A hidden helper thread may still be freeing a task this root allocated,
+  // into this root's memory pools, after the task already counted as done.
+  // Wait, without holding any lock, while the helper team still runs.
+  if (__kmp_threads && __kmp_threads[gtid]) {
+    kmp_info_t *self = __kmp_threads[gtid];
+    while (KMP_ATOMIC_LD_ACQ(&self->th.th_hh_tasks_alive) > 0 &&
+           TCR_4(__kmp_init_hidden_helper) &&
+           !TCR_4(__kmp_hidden_helper_team_done))
+      KMP_YIELD(TRUE);
+#if USE_FAST_MEMORY
+    // Blocks this root freed for other threads go back to them now.
+    __kmp_fast_free_flush(self);
+#endif
+  }
   /* this lock should be ok, since unregister_root_current_thread is never
      called during an abort, only during a normal close. furthermore, if you
      have the forkjoin lock, you should never try to get the initz lock */
@@ -5850,6 +5864,12 @@ void __kmp_free_thread(kmp_info_t *this_th) {
                 __kmp_get_gtid(), this_th->th.th_info.ds.ds_gtid));
 
   KMP_DEBUG_ASSERT(this_th);
+
+#if USE_FAST_MEMORY
+  // Give blocks this thread freed for other threads back to their owners now,
+  // while the owners exist: the thread pool outlives root threads.
+  __kmp_fast_free_flush(this_th);
+#endif
 
   // When moving thread to pool, switch thread to wait on own b_go flag, and
   // uninitialized (NULL team).

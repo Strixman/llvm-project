@@ -651,8 +651,10 @@ void __kmpc_omp_task_begin(ident_t *loc_ref, kmp_int32 gtid, kmp_task_t *task) {
 // gtid: Global thread ID of calling thread
 // taskdata: task to free
 // thread: thread data structure of caller
-static void __kmp_free_task(kmp_int32 gtid, kmp_taskdata_t *taskdata,
-                            kmp_info_t *thread) {
+// Returns the thread whose hidden helper task count the caller must decrement
+// once it no longer touches memory of that thread, or nullptr.
+static kmp_info_t *__kmp_free_task(kmp_int32 gtid, kmp_taskdata_t *taskdata,
+                                   kmp_info_t *thread) {
   KA_TRACE(30, ("__kmp_free_task: T#%d freeing data from task %p\n", gtid,
                 taskdata));
 
@@ -670,6 +672,12 @@ static void __kmp_free_task(kmp_int32 gtid, kmp_taskdata_t *taskdata,
   task->data2.priority = 0;
 
   taskdata->td_flags.freed = 1;
+  // A hidden helper task allocated by a non-helper thread is counted in that
+  // thread until its memory is back in that thread's pools and the freeing
+  // thread is done with that thread's tasks (see the caller).
+  kmp_info_t *owner = taskdata->td_alloc_thread;
+  bool counted = taskdata->td_flags.hidden_helper &&
+                 !KMP_HIDDEN_HELPER_THREAD(owner->th.th_info.ds.ds_gtid);
 // deallocate the taskdata and shared variable blocks associated with this task
 #if USE_FAST_MEMORY
   __kmp_fast_free(thread, taskdata);
@@ -678,6 +686,7 @@ static void __kmp_free_task(kmp_int32 gtid, kmp_taskdata_t *taskdata,
 #endif
 
   KA_TRACE(20, ("__kmp_free_task: T#%d freed task %p\n", gtid, taskdata));
+  return counted ? owner : nullptr;
 }
 
 // __kmp_free_task_and_ancestors: free the current task and ancestors without
@@ -686,9 +695,10 @@ static void __kmp_free_task(kmp_int32 gtid, kmp_taskdata_t *taskdata,
 // gtid: Global thread ID of calling thread
 // taskdata: task to free
 // thread: thread data structure of caller
-static void __kmp_free_task_and_ancestors(kmp_int32 gtid,
-                                          kmp_taskdata_t *taskdata,
-                                          kmp_info_t *thread) {
+static void __kmp_free_task_and_ancestors_walk(kmp_int32 gtid,
+                                               kmp_taskdata_t *taskdata,
+                                               kmp_info_t *thread,
+                                               kmp_info_t **release) {
   // Proxy tasks must always be allowed to free their parents
   // because they can be run in background even in serial mode.
   kmp_int32 team_serial =
@@ -708,7 +718,15 @@ static void __kmp_free_task_and_ancestors(kmp_int32 gtid,
                   gtid, taskdata));
 
     // --- Deallocate my ancestor task ---
-    __kmp_free_task(gtid, taskdata, thread);
+    kmp_info_t *owner = __kmp_free_task(gtid, taskdata, thread);
+    if (owner != nullptr) {
+      // Only a task its own thread allocated is counted, and such a task is
+      // never the parent of another counted task.
+      KMP_DEBUG_ASSERT(*release == nullptr);
+      if (*release != nullptr)
+        KMP_ATOMIC_DEC(&(*release)->th.th_hh_tasks_alive);
+      *release = owner;
+    }
 
     taskdata = parent_taskdata;
 
@@ -746,6 +764,18 @@ static void __kmp_free_task_and_ancestors(kmp_int32 gtid,
       20, ("__kmp_free_task_and_ancestors(exit): T#%d task %p has %d children; "
            "not freeing it yet\n",
            gtid, taskdata, children));
+}
+
+static void __kmp_free_task_and_ancestors(kmp_int32 gtid,
+                                          kmp_taskdata_t *taskdata,
+                                          kmp_info_t *thread) {
+  // The walk can free the counted task's ancestors and clean its parent's
+  // dependence hash, all memory of the task's allocating thread. That thread
+  // may exit as soon as its count drops, so release it only after the walk.
+  kmp_info_t *release = nullptr;
+  __kmp_free_task_and_ancestors_walk(gtid, taskdata, thread, &release);
+  if (release != nullptr)
+    KMP_ATOMIC_DEC(&release->th.th_hh_tasks_alive);
 }
 
 // Only need to keep track of child task counts if any of the following:
@@ -1316,6 +1346,9 @@ kmp_task_t *__kmp_task_alloc(ident_t *loc_ref, kmp_int32 gtid,
     kmp_info_t *shadow_thread = __kmp_threads[KMP_GTID_TO_SHADOW_GTID(gtid)];
     taskdata->td_team = shadow_thread->th.th_team;
     taskdata->td_task_team = shadow_thread->th.th_task_team;
+    // Counted until the task's memory is freed; see __kmp_free_task.
+    if (!KMP_HIDDEN_HELPER_THREAD(gtid))
+      KMP_ATOMIC_INC(&thread->th.th_hh_tasks_alive);
   }
 
   // GEH - TODO: fix this to copy parent task's value of tasking_ser flag
