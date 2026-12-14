@@ -366,16 +366,19 @@ static int __kmp_cpu_domain_prepare(void) {
   DomainUse use;
   if (!use.acquire())
     return KMP_CPU_DOMAIN_BUSY;
-  // Initialize the runtime, and start the hidden helper threads, on a host
-  // thread. New threads inherit their creator's CPU mask (and, on some
-  // platforms, its CPU class), so a domain thread must not create them.
+  // Initialize the runtime on a host thread. New threads inherit their
+  // creator's CPU mask (and, on some platforms, its CPU class), so a domain
+  // thread must not create runtime threads for the host. The hidden helper
+  // threads are not started here: as without domains, the first hidden
+  // helper task of a host thread starts them, and a domain thread never
+  // does. Starting them early would count them against the process's CPUs
+  // and could turn every wait passive (zero block time) before any of them
+  // is needed.
   int gtid = __kmp_entry_gtid();
   if (__kmp_threads[gtid]->th.th_domain != nullptr)
     return KMP_CPU_DOMAIN_BUSY;
   if (!TCR_4(__kmp_init_parallel))
     __kmp_parallel_initialize();
-  if (__kmp_enable_hidden_helper && !TCR_4(__kmp_init_hidden_helper))
-    __kmp_hidden_helper_initialize();
   return KMP_CPU_DOMAIN_OK;
 }
 
