@@ -8,7 +8,9 @@
 
 #include "CPUGroupISA.h"
 
+#include "llvm/Object/ELFTypes.h"
 #include "gtest/gtest.h"
+#include <cstring>
 
 using namespace llvm;
 using namespace llvm::offload::plugin::cpugroups;
@@ -36,6 +38,52 @@ TEST(RISCVExtensionNames, ImpliedNames) {
   EXPECT_FALSE(riscvExtensionNames(set(Zba | Zbb)).contains("b"));
   // Without the base behaviour nothing is confirmed, not even I.
   EXPECT_TRUE(riscvExtensionNames({false, FD, std::nullopt}).count("i") == 0);
+}
+
+// Build a small ELF image with a file-scope Tag_RISCV_arch. Exercise the
+// actual reader even on hosts that cannot assemble RISC-V instructions.
+static Expected<RISCVImageNeeds> readArch(StringRef Arch) {
+  using ELFT = object::ELF64LE;
+  ELFT::Ehdr Header{};
+  memcpy(Header.e_ident, ELF::ElfMagic, 4);
+  Header.e_ident[ELF::EI_CLASS] = ELF::ELFCLASS64;
+  Header.e_ident[ELF::EI_DATA] = ELF::ELFDATA2LSB;
+  Header.e_machine = ELF::EM_RISCV;
+  Header.e_type = ELF::ET_DYN;
+  Header.e_ehsize = sizeof(Header);
+  Header.e_shoff = sizeof(Header);
+  Header.e_shnum = 2;
+  Header.e_shentsize = sizeof(ELFT::Shdr);
+  ELFT::Shdr Sections[2]{};
+  auto &Attrs = Sections[1];
+  Attrs.sh_type = ELF::SHT_RISCV_ATTRIBUTES;
+  Attrs.sh_offset = sizeof(Header) + sizeof(Sections);
+  Attrs.sh_size = 18 + Arch.size();
+  std::string Data(reinterpret_cast<const char *>(&Header), sizeof(Header));
+  Data.append(reinterpret_cast<const char *>(Sections), sizeof(Sections));
+  Data.push_back('A');
+  auto Length = [&](unsigned N) {
+    support::ulittle32_t Size(N);
+    Data.append(reinterpret_cast<const char *>(&Size), sizeof(Size));
+  };
+  Length(17 + Arch.size());
+  Data.append("riscv", 6);
+  Data.push_back(1);
+  Length(7 + Arch.size());
+  Data.push_back(5);
+  Data.append(Arch.data(), Arch.size());
+  Data.push_back(0);
+  return riscvImageNeeds(Data, ELF::EF_RISCV_FLOAT_ABI_SOFT);
+}
+
+TEST(RISCVAdmit, UnknownELFExtension) {
+  auto Known = readArch("rv64i2p1_m2p0");
+  ASSERT_TRUE(!!Known) << toString(Known.takeError());
+  EXPECT_EQ(riscvAdmit(*Known, "g", set(0), set(0)), "");
+  auto Needs = readArch("rv64i2p1_m2p0_xfoo1p0");
+  ASSERT_TRUE(!!Needs) << toString(Needs.takeError());
+  EXPECT_EQ(riscvAdmit(*Needs, "g", set(0), set(0)),
+            "image needs xfoo, which CPUs of group 'g' lack");
 }
 
 TEST(RISCVAdmit, ExtensionsOfGroupAndHost) {
@@ -75,6 +123,12 @@ TEST(RISCVAdmit, VectorLength) {
   EXPECT_EQ(riscvAdmit({{"v"}, 128}, "g", set(V), set(V)), "");
   EXPECT_EQ(riscvAdmit({{"v"}, 256}, "g", set(V), set(V, 256)),
             "image needs zvl256b, which CPUs of group 'g' lack");
+}
+
+TEST(RISCVAdmit, UnnamedHostBits) {
+  // Kernel support can grow before this runtime knows the names.
+  EXPECT_FALSE(riscvGroupCoversHost("g", set(0), set(1ULL << 63)).empty());
+  EXPECT_TRUE(riscvGroupCoversHost("g", set(1ULL << 63), set(0)).empty());
 }
 
 TEST(RISCVAdmit, GroupMustCoverHost) {

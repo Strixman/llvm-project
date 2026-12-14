@@ -8,7 +8,7 @@
 // RUN: env OMP_TARGET_OFFLOAD=MANDATORY %not --crash %t.jit group 2>&1 \
 // RUN:   | %fcheck-generic --check-prefix=BITCODE
 //
-// On RISC-V an image needing an extension the CPUs lack (no K3 CPU has Zbkb),
+// On RISC-V an image needing an extension the CPUs lack,
 // or a longer minimum vector length than the group is known to have, is
 // refused before it is loaded: its constructor never runs. Under the default
 // policy no device has an image, so the region runs on the host; under

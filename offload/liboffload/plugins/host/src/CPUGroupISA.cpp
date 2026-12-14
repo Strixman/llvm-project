@@ -12,6 +12,9 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/Object/ELFObjectFile.h"
+#include "llvm/Support/RISCVAttributeParser.h"
+#include "llvm/Support/RISCVAttributes.h"
+#include "llvm/TargetParser/RISCVISAInfo.h"
 #include "llvm/TargetParser/SubtargetFeature.h"
 
 #include <algorithm>
@@ -134,6 +137,35 @@ llvm::offload::plugin::cpugroups::riscvImageNeeds(StringRef Image,
   if ((Flags & ELF::EF_RISCV_FLOAT_ABI) != HostFloatABI)
     return isaError("image's float ABI differs from the host process's");
 
+  // getFeatures() deliberately omits extensions unknown to LLVM. An
+  // image may have been produced by a newer compiler, so recover those
+  // names from the ELF attribute before checking CPU support.
+  RISCVAttributeParser Attributes;
+  auto Sections = Elf->getELFFile().sections();
+  if (!Sections)
+    return Sections.takeError();
+  bool Found = false;
+  for (const auto &Sec : *Sections) {
+    if (Sec.sh_type != ELF::SHT_RISCV_ATTRIBUTES)
+      continue;
+    if (Found)
+      return isaError("image has multiple RISC-V attribute sections");
+    Found = true;
+    auto Bytes = Elf->getELFFile().getSectionContents(Sec);
+    if (!Bytes)
+      return Bytes.takeError();
+    if (Bytes->empty())
+      return isaError("empty RISC-V attribute section");
+    if (Error E = Attributes.parse(*Bytes, llvm::endianness::little))
+      return std::move(E);
+  }
+  auto Arch = Attributes.getAttributeString(RISCVAttrs::ARCH);
+  if (!Arch)
+    return isaError("image has no RISC-V arch attribute");
+  auto ISA = RISCVISAInfo::parseNormalizedArchString(*Arch);
+  if (!ISA)
+    return ISA.takeError();
+
   auto FeaturesOrErr = Elf->getFeatures();
   if (!FeaturesOrErr)
     return FeaturesOrErr.takeError();
@@ -160,6 +192,9 @@ llvm::offload::plugin::cpugroups::riscvImageNeeds(StringRef Image,
   if (!HasArch)
     return isaError("image has no RISC-V arch attribute, so its extensions "
                     "cannot be checked");
+  for (const auto &Ext : (*ISA)->getExtensions())
+    if (!RISCVISAInfo::isSupportedExtension(Ext.first))
+      Needs.Extensions.push_back(Ext.first);
   if (Flags & ELF::EF_RISCV_TSO)
     Needs.Extensions.push_back("ztso");
   llvm::sort(Needs.Extensions);
@@ -202,6 +237,14 @@ std::string llvm::offload::plugin::cpugroups::riscvGroupCoversHost(
   for (const auto &E : riscvExtensionNames(Host))
     if (!GroupNames.contains(E.getKey()))
       Missing.push_back(E.getKey().str());
+  // An IFUNC resolver may already have selected instructions associated
+  // with a newer kernel bit, even if this runtime cannot name it yet.
+  uint64_t Known = 7;
+  for (const auto &E : ImaExt0Names)
+    Known |= uint64_t(1) << E.Bit;
+  uint64_t Unknown = Host.ImaExt0 & ~Group.ImaExt0 & ~Known;
+  if (Unknown)
+    Missing.push_back("IMA_EXT_0 mask 0x" + utohexstr(Unknown));
   if (Missing.empty())
     return "";
   llvm::sort(Missing);
