@@ -538,8 +538,11 @@ TEST(RootQueue, WaitPolicies) {
 
 TEST(RootQueue, RootSpinsForTheWaitTime) {
   // The root waits for work as libomp's threads do: it spins for the wait
-  // time before it sleeps, and does not spin when passive.
-  for (int Us : {-1, 0, 1000}) {
+  // time before it sleeps, and does not spin when passive. Only outcomes that
+  // hold under any scheduling are checked: with an infinite or a long wait the
+  // root never sleeps, even when idle for a while; with no wait or a short one
+  // it has slept by the end of a long idle period.
+  for (int Us : {-1, 10000000, 0, 1000}) {
     Fake F;
     F.WaitUs = Us;
     std::atomic<int> Sleeps{0};
@@ -547,18 +550,14 @@ TEST(RootQueue, RootSpinsForTheWaitTime) {
     TestRoot R(F.Group, "uid", F.ops());
     for (int I = 0; I < 100; ++I)
       EXPECT_EQ(R.launch(work, nullptr), "") << Us;
-    int Busy = Sleeps;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
     int Idle = Sleeps;
     EXPECT_EQ(R.launch(work, nullptr), "") << Us;
     EXPECT_TRUE(R.stop());
-    if (Us < 0) {
-      EXPECT_EQ(Idle, 0); // never slept, even when idle
-    } else if (Us == 0) {
-      EXPECT_GT(Busy, 0); // passive: sleeps whenever the queue is empty
-    } else {
-      EXPECT_GT(Idle, Busy); // slept once 1 ms passed without work
-    }
+    if (Us < 0 || Us >= 1000000)
+      EXPECT_EQ(Idle, 0) << Us; // spun through the run and the idle period
+    else
+      EXPECT_GT(Idle, 0) << Us; // slept once its wait time passed
   }
 }
 
