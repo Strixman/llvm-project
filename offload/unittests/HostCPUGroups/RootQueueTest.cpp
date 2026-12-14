@@ -537,9 +537,10 @@ TEST(RootQueue, WaitPolicies) {
 }
 
 TEST(RootQueue, GroupThreadNeverJoins) {
-  Fake F;
   // Leaked on purpose: a root abandoned by a stop from a group thread keeps
-  // its state, as at process exit.
+  // its state, as at process exit. Its thread runs on after this test and
+  // calls back into the fake table, so the fake is leaked with it.
+  Fake &F = *new Fake;
   auto *R = new TestRoot(F.Group, "uid", F.ops());
   static TestRoot *Root;
   static int StopResult;
