@@ -21,6 +21,7 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/Error.h"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -40,6 +41,9 @@ struct RISCVCPUSetISA {
 
 /// Extension names a set has, including those its reported extensions imply.
 StringSet<> riscvExtensionNames(const RISCVCPUSetISA &ISA);
+
+inline constexpr std::array<const char *, 7> MachineWideProperties = {
+    "za64rs", "zic64b", "ziccamoa", "ziccif", "zicclsm", "ziccrse", "zicbop"};
 
 /// Whether an extension states a property of the whole machine rather than of
 /// one CPU; such extensions are accepted without a hwprobe key.

@@ -110,9 +110,7 @@ bool llvm::offload::plugin::cpugroups::isMachineWideProperty(StringRef Name) {
   // CPUs sharing one coherent memory have alike, and Zicbop, whose prefetches
   // are hints that run as no-ops without it. No riscv_hwprobe key reports
   // them, and distribution start files carry them into every image.
-  static constexpr const char *Names[] = {
-      "za64rs", "zic64b", "ziccamoa", "ziccif", "zicclsm", "ziccrse", "zicbop"};
-  return llvm::is_contained(Names, Name);
+  return llvm::is_contained(MachineWideProperties, Name);
 }
 
 static Error isaError(const Twine &Msg) {

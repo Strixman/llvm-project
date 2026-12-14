@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "CPUGroupISA.h"
+#include "llvm/ADT/StringExtras.h"
 
 #include "llvm/Object/ELFTypes.h"
 #include "gtest/gtest.h"
@@ -101,6 +102,8 @@ TEST(RISCVAdmit, ExtensionsOfGroupAndHost) {
 }
 
 TEST(RISCVAdmit, MachineWideProperties) {
+  EXPECT_EQ(llvm::join(MachineWideProperties, ", "),
+            "za64rs, zic64b, ziccamoa, ziccif, zicclsm, ziccrse, zicbop");
   // What distribution start files built for RVA23 add to every image.
   RISCVImageNeeds Needs{{"za64rs", "zic64b", "ziccamoa", "ziccif", "zicclsm",
                          "ziccrse", "zicbop", "i"},

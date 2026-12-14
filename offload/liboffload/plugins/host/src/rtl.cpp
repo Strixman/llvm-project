@@ -34,6 +34,7 @@
 #include "PluginInterface.h"
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Frontend/OpenMP/OMPConstants.h"
@@ -765,6 +766,11 @@ private:
     }
 #endif
     CPUGroups = std::move(*GroupsOrErr);
+#if defined(__riscv) && defined(__linux__)
+    ODBG(OLDT_Init)
+        << "RISC-V machine-wide properties accepted without hwprobe: "
+        << llvm::join(cpugroups::MachineWideProperties, ", ");
+#endif
     for (size_t I = 0; I < CPUGroups.size(); ++I) {
       const CPUGroup &G = CPUGroups[I];
       std::string CPUs, Admitted;

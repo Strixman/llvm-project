@@ -29,13 +29,16 @@
 // USM: device address is host 1
 // USM: close map copied 1
 // USM: halves ok
+// USM: halves bytes transferred 0
 // COPY: payload bytes transferred {{[1-9][0-9]*}}
 // COPY: device address is host 0
 // COPY: close map copied 1
 // COPY: halves ok
+// COPY: halves bytes transferred {{[1-9][0-9]*}}
 
 #include "groups.h"
 #include <omp-tools.h>
+#include <stdint.h>
 
 #ifdef USM
 #pragma omp requires unified_shared_memory
@@ -43,12 +46,25 @@
 
 enum { N = 8192 };
 static char *payload, *small;
+static size_t allocs, deletes, transfers;
 static size_t payload_size, small_size, payload_bytes, small_bytes;
 
 static size_t overlap(const char *a, size_t n, const char *lo, size_t len) {
-  const char *b = a + n, *hi = lo + len;
-  const char *s = a > lo ? a : lo, *e = b < hi ? b : hi;
-  return e > s ? (size_t)(e - s) : 0;
+  // The host and payload can be different allocations. Compare address
+  // distances without ordering unrelated pointers or forming end pointers.
+  if (!a || !lo || !len || !n)
+    return 0;
+  uintptr_t x = (uintptr_t)a, y = (uintptr_t)lo;
+  if (x < y) {
+    if (y - x >= n)
+      return 0;
+    n -= y - x;
+  } else {
+    if (x - y >= len)
+      return 0;
+    len -= x - y;
+  }
+  return n < len ? n : len;
 }
 
 static void on_data_op(ompt_scope_endpoint_t endpoint, ompt_data_t *task,
@@ -60,6 +76,14 @@ static void on_data_op(ompt_scope_endpoint_t endpoint, ompt_data_t *task,
     return;
   const char *host;
   switch (optype) {
+  case ompt_target_data_alloc:
+  case ompt_target_data_alloc_async:
+    __atomic_fetch_add(&allocs, 1, __ATOMIC_RELAXED);
+    return;
+  case ompt_target_data_delete:
+  case ompt_target_data_delete_async:
+    __atomic_fetch_add(&deletes, 1, __ATOMIC_RELAXED);
+    return;
   case ompt_target_data_transfer_to_device:
   case ompt_target_data_transfer_to_device_async:
     host = src;
@@ -71,6 +95,7 @@ static void on_data_op(ompt_scope_endpoint_t endpoint, ompt_data_t *task,
   default: // allocations, deletes and associations move no payload
     return;
   }
+  __atomic_fetch_add(&transfers, 1, __ATOMIC_RELAXED);
   __atomic_fetch_add(&payload_bytes,
                      overlap(host, bytes, payload, payload_size),
                      __ATOMIC_RELAXED);
@@ -102,8 +127,14 @@ int main(int argc, char **argv) {
     groups_setup(argv);
     d = groups_device(0);
   }
+  char control[32];
+  GROUPS_CHECK(overlap(control, 4, NULL, 0) == 0);
+  GROUPS_CHECK(overlap(control + 2, 8, control + 6, 12) == 4);
+  GROUPS_CHECK(overlap(control + 6, 12, control + 2, 8) == 4);
+  GROUPS_CHECK(overlap(control, 6, control + 6, 12) == 0);
   payload_size = N * sizeof(int);
   payload = malloc(payload_size);
+  GROUPS_CHECK(payload);
   int *p = (int *)payload;
   for (int i = 0; i < N; ++i)
     p[i] = i;
@@ -125,6 +156,7 @@ int main(int argc, char **argv) {
 
   small_size = 64;
   small = malloc(small_size);
+  GROUPS_CHECK(small);
   memset(small, 1, small_size);
   char *s = small;
 #pragma omp target device(d) map(close, tofrom : s[0 : 64])
@@ -158,6 +190,9 @@ int main(int argc, char **argv) {
 
   // Two target tasks update disjoint halves of one array.
   int *a = malloc(N * sizeof(int));
+  GROUPS_CHECK(a);
+  payload = (char *)a;
+  payload_bytes = 0;
   for (int i = 0; i < N; ++i)
     a[i] = 0;
   for (int h = 0; h < 2; ++h) {
@@ -171,5 +206,11 @@ int main(int argc, char **argv) {
   for (int i = 0; i < N; ++i)
     ok &= a[i] == i + 1;
   printf("halves %s\n", ok ? "ok" : "wrong");
+  printf("halves bytes transferred %zu\n", payload_bytes);
+  printf("operations: alloc %zu delete %zu transfer %zu\n", allocs, deletes,
+         transfers);
+  free(a);
+  free(small);
+  free(p);
   return 0;
 }
