@@ -12,6 +12,7 @@
 
 #include <cassert>
 #include <cstddef>
+#include <dlfcn.h>
 #include <string>
 #include <unordered_map>
 
@@ -26,7 +27,6 @@
 #include "llvm/Frontend/OpenMP/OMPConstants.h"
 #include "llvm/Frontend/OpenMP/OMPDeviceConstants.h"
 #include "llvm/Frontend/OpenMP/OMPGridValues.h"
-#include "llvm/Support/DynamicLibrary.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
@@ -46,7 +46,6 @@ struct GenELF64DeviceTy;
 struct GenELF64PluginTy;
 
 using llvm::endianness;
-using llvm::sys::DynamicLibrary;
 using namespace error;
 
 /// Class implementing kernel functionalities for GenELF64.
@@ -112,15 +111,18 @@ struct GenELF64DeviceImageTy : public DeviceImageTy {
   /// Create the GenELF64 image with the id and the target image pointer.
   GenELF64DeviceImageTy(int32_t ImageId, GenericDeviceTy &Device,
                         std::unique_ptr<MemoryBuffer> &&TgtImage)
-      : DeviceImageTy(ImageId, Device, std::move(TgtImage)), DynLib() {}
+      : DeviceImageTy(ImageId, Device, std::move(TgtImage)) {}
 
-  /// Getter and setter for the dynamic library.
-  DynamicLibrary &getDynamicLibrary() { return DynLib; }
-  void setDynamicLibrary(const DynamicLibrary &Lib) { DynLib = Lib; }
+  /// Getter and setter for the handle of the loaded image.
+  void *getHandle() const { return Handle; }
+  void setHandle(void *H) { Handle = H; }
 
 private:
-  /// The dynamic library that loaded the image.
-  DynamicLibrary DynLib;
+  /// The image's handle from dlopen. The plugin owns it, so the image stays
+  /// mapped until unloadBinaryImpl: a handle kept in a process-wide set would
+  /// be closed by an exit handler that runs before the offload runtime's
+  /// own teardown, while a region may still execute the image's code.
+  void *Handle = nullptr;
 };
 
 /// Class implementing the device functionalities for GenELF64.
@@ -138,14 +140,16 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     return Plugin::success();
   }
 
-  /// Unload the binary image
-  ///
-  /// TODO: This currently does nothing, and should be implemented as part of
-  /// broader memory handling logic for this plugin
+  /// Unload the binary image.
   Error unloadBinaryImpl(DeviceImageTy *Image) override {
     auto Elf = reinterpret_cast<GenELF64DeviceImageTy *>(Image);
-    DynamicLibrary::closeLibrary(Elf->getDynamicLibrary());
+    int Rc = Elf->getHandle() ? dlclose(Elf->getHandle()) : 0;
+    const char *Msg = Rc ? dlerror() : nullptr;
     Plugin.free(Elf);
+    if (Rc)
+      return Plugin::error(ErrorCode::BACKEND_FAILURE,
+                           "failed to unload target image: %s",
+                           Msg ? Msg : "unknown error");
     return Plugin::success();
   }
 
@@ -199,18 +203,16 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
                            "failed to write target image to tmpfile %s",
                            TmpFileName.c_str());
 
-    // Load the temporary file as a dynamic library.
-    std::string ErrMsg;
-    DynamicLibrary DynLib =
-        DynamicLibrary::getLibrary(TmpFileName.c_str(), &ErrMsg);
-
-    // Check if the loaded library is valid.
-    if (!DynLib.isValid())
+    // Load the temporary file as a dynamic library, with the flags
+    // llvm::sys::DynamicLibrary uses.
+    void *Handle = dlopen(TmpFileName.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+    if (!Handle) {
+      const char *Msg = dlerror();
       return Plugin::error(ErrorCode::INVALID_BINARY,
-                           "failed to load target image: %s", ErrMsg.c_str());
-
-    // Save a reference of the image's dynamic library.
-    Image->setDynamicLibrary(DynLib);
+                           "failed to load target image: %s",
+                           Msg ? Msg : "unknown error");
+    }
+    Image->setHandle(Handle);
 
     return Image;
   }
@@ -455,11 +457,8 @@ public:
     GenELF64DeviceImageTy &GenELF64Image =
         static_cast<GenELF64DeviceImageTy &>(Image);
 
-    // Get dynamic library that has loaded the device image.
-    DynamicLibrary &DynLib = GenELF64Image.getDynamicLibrary();
-
-    // Get the address of the symbol.
-    void *Addr = DynLib.getAddressOfSymbol(GlobalName);
+    // Get the address of the symbol in the loaded image.
+    void *Addr = dlsym(GenELF64Image.getHandle(), GlobalName);
     if (Addr == nullptr) {
       return Plugin::error(ErrorCode::NOT_FOUND, "failed to load global '%s'",
                            GlobalName);
