@@ -1654,6 +1654,38 @@ kmp_affin_mask_t *__kmp_affinity_get_offline_cpus() {
   return __kmp_parse_cpu_list("/sys/devices/system/cpu/offline");
 }
 
+#if KMP_OS_LINUX
+// With norespect, the online CPUs are only candidates. A restricted task
+// may get a smaller set, or the kernel may reject the whole request. In the
+// latter case grow the original mask one CPU at a time, keeping only CPUs
+// that can be bound together. Never change the saved startup mask.
+static int __kmp_affinity_check_machine_mask(kmp_affin_mask_t *mask,
+                                             kmp_affin_mask_t *original) {
+  int cpu;
+  if (__kmp_set_system_affinity(mask, FALSE) != 0) {
+    kmp_affin_mask_t *allowed;
+    KMP_CPU_ALLOC(allowed);
+    KMP_CPU_COPY(allowed, original);
+    KMP_CPU_SET_ITERATE(cpu, mask) {
+      if (!KMP_CPU_ISSET(cpu, mask) || KMP_CPU_ISSET(cpu, allowed))
+        continue;
+      KMP_CPU_SET(cpu, allowed);
+      if (__kmp_set_system_affinity(allowed, FALSE) != 0)
+        KMP_CPU_CLR(cpu, allowed);
+    }
+    KMP_CPU_FREE(allowed);
+  }
+  __kmp_get_system_affinity(mask, TRUE);
+  __kmp_set_system_affinity(original, TRUE);
+  int count = 0;
+  KMP_CPU_SET_ITERATE(cpu, mask) {
+    if (KMP_CPU_ISSET(cpu, mask))
+      ++count;
+  }
+  return count;
+}
+#endif
+
 // Return the number of available procs
 int __kmp_affinity_entire_machine_mask(kmp_affin_mask_t *mask) {
   int avail_proc = 0;
@@ -4833,6 +4865,10 @@ static void __kmp_aux_affinity_initialize_masks(kmp_affinity_t &affinity) {
 #endif
       __kmp_avail_proc =
           __kmp_affinity_entire_machine_mask(__kmp_affin_fullMask);
+#if KMP_OS_LINUX
+      __kmp_avail_proc = __kmp_affinity_check_machine_mask(
+          __kmp_affin_fullMask, __kmp_affin_origMask);
+#endif
 #if KMP_OS_WINDOWS
       if (__kmp_num_proc_groups <= 1) {
         // Copy expanded full mask if topology has single processor group
