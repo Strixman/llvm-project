@@ -22,6 +22,7 @@
 #include "Shared/Debug.h"
 #include "Utils/ELF.h"
 
+#include "CPUGroupISA.h"
 #include "CPUGroupPlatform.h"
 #include "CPUGroups.h"
 #include "GlobalHandler.h"
@@ -29,6 +30,7 @@
 #include "PluginInterface.h"
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Frontend/OpenMP/OMPConstants.h"
 #include "llvm/Frontend/OpenMP/OMPDeviceConstants.h"
@@ -51,6 +53,7 @@ namespace plugin {
 /// Forward declarations for all specialized data structures.
 struct GenELF64KernelTy;
 struct GenELF64DeviceTy;
+struct GenELF64PluginTy;
 struct GenELF64PluginTy;
 
 using llvm::endianness;
@@ -152,23 +155,10 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     return Plugin::success();
   }
 
-  /// CPU-group devices run only ELF images: a bitcode image would be compiled
-  /// and loaded without any check of the group's CPUs.
-  Error checkImageBeforeLoad(StringRef Image) override {
-    if (!Group)
-      return Plugin::success();
-    switch (identify_magic(Image)) {
-    case file_magic::elf:
-    case file_magic::elf_relocatable:
-    case file_magic::elf_executable:
-    case file_magic::elf_shared_object:
-      return Plugin::success();
-    default:
-      return Plugin::error(ErrorCode::INVALID_BINARY,
-                           "CPU group '%s' accepts only ELF images",
-                           Group->Name.c_str());
-    }
-  }
+  /// CPU-group devices run only ELF images, and only images their CPUs and
+  /// the CPUs that load them can run: a bitcode image would be compiled and
+  /// loaded without any check of the group's CPUs.
+  Error checkImageBeforeLoad(StringRef Image) override;
 
   /// Unload the binary image.
   Error unloadBinaryImpl(DeviceImageTy *Image) override {
@@ -555,6 +545,45 @@ struct GenELF64PluginTy final : public GenericPluginTy {
     return new GenELF64DeviceTy(Plugin, DeviceId, NumDevices, Group);
   }
 
+  /// The reason a group device must not load an ELF image, or an empty
+  /// string if it may. Every check runs before anything of the image is
+  /// loaded, so none of its constructors or resolvers runs on a refusal.
+  std::string groupImageRefusal(uint32_t DeviceId, StringRef Image) const {
+#if defined(__riscv) && defined(__linux__)
+    const CPUGroup &Group = CPUGroups[DeviceId];
+    auto NeedsOrErr = cpugroups::riscvImageNeeds(Image, HostFloatABI);
+    if (!NeedsOrErr)
+      return "CPU group '" + Group.Name +
+             "' refuses an image: " + toString(NeedsOrErr.takeError());
+    std::string Msg = cpugroups::riscvGroupCoversHost(
+        Group.Name, GroupISA[DeviceId], HostISA);
+    if (Msg.empty())
+      Msg = cpugroups::riscvAdmit(*NeedsOrErr, Group.Name, GroupISA[DeviceId],
+                                  HostISA);
+    return Msg;
+#else
+    // On x86-64 and AArch64 Linux guarantees one feature set for all CPUs,
+    // so a group adds no difference and the stock check applies.
+    return "";
+#endif
+  }
+
+  /// Images for groups are checked against the group's CPUs before load.
+  Expected<bool> isELFCompatible(uint32_t DeviceId,
+                                 StringRef Image) const override {
+#if _WIN32
+    return false;
+#else
+    if (!GroupsRequested)
+      return true;
+    std::string Msg = groupImageRefusal(DeviceId, Image);
+    if (Msg.empty())
+      return true;
+    REPORT() << Msg;
+    return false;
+#endif // _WIN32
+  }
+
   /// CPU-group devices accept only ELF images (see checkImageBeforeLoad).
   Expected<bool> isBitcodeCompatible(uint32_t DeviceId) const override {
     if (!GroupsRequested)
@@ -582,16 +611,6 @@ struct GenELF64PluginTy final : public GenericPluginTy {
   /// This plugin does not support exchanging data between two devices.
   bool isDataExchangable(int32_t SrcDeviceId, int32_t DstDeviceId) override {
     return true;
-  }
-
-  /// All images (ELF-compatible) should be compatible with this plugin.
-  Expected<bool> isELFCompatible(uint32_t, StringRef) const override {
-#if _WIN32
-    // Windows does not support ELF binaries, so return false for all images.
-    return false;
-#else
-    return true;
-#endif // _WIN32
   }
 
   Triple::ArchType getTripleArch() const override {
@@ -656,13 +675,40 @@ private:
     if (!GroupsOrErr)
       return GroupsOrErr.takeError();
 #if defined(__riscv)
-    // Images run on every CPU of a group, and RISC-V CPUs of one machine can
-    // differ in extensions and vector length. Until images are checked
-    // against each group's CPUs, no group is published.
-    return Plugin::error(ErrorCode::UNSUPPORTED,
-                         "%s: CPU groups need an image ISA check against the "
-                         "group's CPUs, which this build lacks on RISC-V",
-                         cpugroups::GroupsEnvVar);
+    // RISC-V CPUs of one machine can differ in extensions and vector length,
+    // so images are checked against what the kernel reports for each group
+    // and for the CPUs that load them (the start-up set).
+    std::vector<int> Startup;
+    for (int CPU : Facts.Possible)
+      if (Allowed(CPU))
+        Startup.push_back(CPU);
+    auto HostOrErr = cpugroups::riscvProbe(Startup);
+    if (!HostOrErr)
+      return HostOrErr.takeError();
+    HostISA = *HostOrErr;
+    if (HostISA.ImaExt0 & (1ULL << 2)) {
+      auto VLenOrErr = cpugroups::riscvMinVLen(Startup);
+      if (!VLenOrErr)
+        return VLenOrErr.takeError();
+      HostISA.VLen = *VLenOrErr;
+    }
+    for (const CPUGroup &Group : *GroupsOrErr) {
+      auto ISAOrErr = cpugroups::riscvProbe(Group.CPUs);
+      if (!ISAOrErr)
+        return ISAOrErr.takeError();
+      // The platform knows the vector length of CPUs it admits. A group of
+      // start-up CPUs only can be measured like the start-up set.
+      ISAOrErr->VLen = cpugroups::platformVectorBits(Group);
+      bool AllStartup =
+          llvm::none_of(Group.Admitted, [](unsigned char A) { return A != 0; });
+      if (!ISAOrErr->VLen && AllStartup && (ISAOrErr->ImaExt0 & (1ULL << 2))) {
+        auto VLenOrErr = cpugroups::riscvMinVLen(Group.CPUs);
+        if (!VLenOrErr)
+          return VLenOrErr.takeError();
+        ISAOrErr->VLen = *VLenOrErr;
+      }
+      GroupISA.push_back(*ISAOrErr);
+    }
 #endif
     CPUGroups = std::move(*GroupsOrErr);
     return Plugin::success();
@@ -740,7 +786,43 @@ private:
   /// this plugin is a CPU group, and CPUGroups[I] belongs to device I.
   bool GroupsRequested = false;
   std::vector<CPUGroup> CPUGroups;
+#if defined(__riscv) && defined(__linux__)
+  /// What the start-up CPUs, and each group's CPUs, have in common.
+  cpugroups::RISCVCPUSetISA HostISA;
+  std::vector<cpugroups::RISCVCPUSetISA> GroupISA;
+  /// This process's float ABI, which every image must share.
+  static constexpr unsigned HostFloatABI =
+#if defined(__riscv_float_abi_double)
+      ELF::EF_RISCV_FLOAT_ABI_DOUBLE;
+#elif defined(__riscv_float_abi_single)
+      ELF::EF_RISCV_FLOAT_ABI_SINGLE;
+#else
+      ELF::EF_RISCV_FLOAT_ABI_SOFT;
+#endif
+#endif
 };
+
+Error GenELF64DeviceTy::checkImageBeforeLoad(StringRef Image) {
+  if (!Group)
+    return Plugin::success();
+  switch (identify_magic(Image)) {
+  case file_magic::elf:
+  case file_magic::elf_relocatable:
+  case file_magic::elf_executable:
+  case file_magic::elf_shared_object:
+    break;
+  default:
+    return Plugin::error(ErrorCode::INVALID_BINARY,
+                         "CPU group '%s' accepts only ELF images",
+                         Group->Name.c_str());
+  }
+  std::string Msg =
+      static_cast<const GenELF64PluginTy &>(Plugin).groupImageRefusal(
+          getDeviceId(), Image);
+  if (!Msg.empty())
+    return Plugin::error(ErrorCode::INVALID_BINARY, "%s", Msg.c_str());
+  return Plugin::success();
+}
 
 template <typename... ArgsTy>
 [[maybe_unused]] static Error Plugin::check(int32_t Code, const char *ErrMsg,

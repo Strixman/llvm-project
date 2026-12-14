@@ -1,7 +1,4 @@
 // REQUIRES: host || riscv64-unknown-linux-gnu
-// On RISC-V no group is published until images are checked against the
-// groups' CPUs.
-// XFAIL: riscv64-unknown-linux-gnu
 // RUN: %libomptarget-compile-generic
 // RUN: %libomptarget-run-generic 2>&1 | %fcheck-generic
 

@@ -9,6 +9,7 @@ add_target_library(LLVMOffloadPlugin.host ${machine})
 target_sources(LLVMOffloadPlugin.host PRIVATE
   src/rtl.cpp
   src/CPUGroups.cpp
+  src/CPUGroupISA.cpp
   src/CPUGroupPlatformDefault.cpp)
 
 target_include_directories(LLVMOffloadPlugin.host PRIVATE
