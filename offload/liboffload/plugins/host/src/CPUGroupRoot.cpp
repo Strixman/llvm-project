@@ -32,6 +32,24 @@ void cpuRelax() {
 #endif
 }
 
+// Spin until Ready() holds or Us microseconds pass (-1: no limit, 0: do not
+// spin), yielding now and then. Returns Ready().
+template <typename Pred> bool spinFor(int Us, Pred Ready) {
+  if (Us == 0)
+    return Ready();
+  auto Start = std::chrono::steady_clock::now();
+  for (unsigned Spins = 1; !Ready(); ++Spins) {
+    if ((Spins & 1023) == 0) {
+      if (Us > 0 && std::chrono::steady_clock::now() - Start >=
+                        std::chrono::microseconds(Us))
+        return Ready();
+      sched_yield();
+    }
+    cpuRelax();
+  }
+  return true;
+}
+
 std::string errnoText(int Err) {
   char Buf[128];
   // GNU strerror_r may return a static string instead of filling Buf.
@@ -182,7 +200,7 @@ void GroupRoot::publishLocked() {
   if (!StartFailure.empty()) {
     fail(StartFailure);
     // The root may already be asleep when the creator reports an error.
-    pthread_cond_signal(&Work);
+    wakeRootLocked();
   } else if (!RootFailure.empty())
     fail(RootFailure);
   else {
@@ -305,8 +323,24 @@ void *GroupRoot::rootMain(void *Arg) {
   R.hook(RootStep::RootReported);
   bool Failed = R.S == State::Failed || !R.RootFailure.empty();
   while (!Failed) {
-    while (R.Queue.empty() && !R.StopRequested && R.S != State::Failed)
+    // Wait for work as libomp's threads do: spin for the OpenMP wait time,
+    // then sleep. Every change the loop waits for bumps WorkSeq under Lock.
+    bool Spun = false;
+    while (R.Queue.empty() && !R.StopRequested && R.S != State::Failed) {
+      if (!Spun) {
+        Spun = true;
+        uint64_t Seen = R.WorkSeq.load(std::memory_order_relaxed);
+        pthread_mutex_unlock(&R.Lock);
+        int Us = R.Ops.WaitTimeUs ? R.Ops.WaitTimeUs() : 0;
+        spinFor(Us, [&] {
+          return R.WorkSeq.load(std::memory_order_acquire) != Seen;
+        });
+        pthread_mutex_lock(&R.Lock);
+        continue;
+      }
+      R.hook(RootStep::RootSleeping);
       pthread_cond_wait(&R.Work, &R.Lock);
+    }
     if (R.Queue.empty())
       break;
     Job *J = R.Queue.front();
@@ -333,22 +367,15 @@ void GroupRoot::runJob(void *Arg) {
   J->Func(J->Args);
 }
 
+void GroupRoot::wakeRootLocked() {
+  WorkSeq.fetch_add(1, std::memory_order_release);
+  pthread_cond_signal(&Work);
+}
+
 void GroupRoot::waitDone(Job &J) {
   // Spin for the OpenMP wait time (0: passive, -1: infinite), then sleep.
   int Us = Ops.WaitTimeUs ? Ops.WaitTimeUs() : 0;
-  if (Us != 0) {
-    auto Start = std::chrono::steady_clock::now();
-    for (unsigned Spins = 1; !J.Done.load(std::memory_order_acquire); ++Spins) {
-      if ((Spins & 1023) == 0) {
-        if (Us > 0 && std::chrono::steady_clock::now() - Start >=
-                          std::chrono::microseconds(Us))
-          break;
-        sched_yield();
-      }
-      cpuRelax();
-    }
-  }
-  if (J.Done.load(std::memory_order_acquire))
+  if (spinFor(Us, [&] { return J.Done.load(std::memory_order_acquire); }))
     return;
   pthread_mutex_lock(&Lock);
   while (!J.Done.load(std::memory_order_acquire))
@@ -435,7 +462,7 @@ std::string GroupRoot::launch(void (*Func)(void **), void **Args,
   J.Args = Args;
   ++Submitters;
   Queue.push_back(&J);
-  pthread_cond_signal(&Work);
+  wakeRootLocked();
   pthread_mutex_unlock(&Lock);
   hook(RootStep::Submitted);
 
@@ -465,14 +492,14 @@ bool GroupRoot::stop() {
     Abandoned = true;
     pthread_mutex_lock(&Lock);
     StopRequested = true;
-    pthread_cond_signal(&Work);
+    wakeRootLocked();
     pthread_cond_broadcast(&StateChanged);
     pthread_mutex_unlock(&Lock);
     return false;
   }
   pthread_mutex_lock(&Lock);
   StopRequested = true;
-  pthread_cond_signal(&Work);
+  wakeRootLocked();
   pthread_cond_broadcast(&StateChanged);
   pthread_mutex_unlock(&Lock);
   hook(RootStep::StopClosed);

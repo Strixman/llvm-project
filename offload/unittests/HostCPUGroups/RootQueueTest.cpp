@@ -536,6 +536,32 @@ TEST(RootQueue, WaitPolicies) {
   }
 }
 
+TEST(RootQueue, RootSpinsForTheWaitTime) {
+  // The root waits for work as libomp's threads do: it spins for the wait
+  // time before it sleeps, and does not spin when passive.
+  for (int Us : {-1, 0, 1000}) {
+    Fake F;
+    F.WaitUs = Us;
+    std::atomic<int> Sleeps{0};
+    F.Hook = [&](RootStep S) { Sleeps += S == RootStep::RootSleeping; };
+    TestRoot R(F.Group, "uid", F.ops());
+    for (int I = 0; I < 100; ++I)
+      EXPECT_EQ(R.launch(work, nullptr), "") << Us;
+    int Busy = Sleeps;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    int Idle = Sleeps;
+    EXPECT_EQ(R.launch(work, nullptr), "") << Us;
+    EXPECT_TRUE(R.stop());
+    if (Us < 0) {
+      EXPECT_EQ(Idle, 0); // never slept, even when idle
+    } else if (Us == 0) {
+      EXPECT_GT(Busy, 0); // passive: sleeps whenever the queue is empty
+    } else {
+      EXPECT_GT(Idle, Busy); // slept once 1 ms passed without work
+    }
+  }
+}
+
 TEST(RootQueue, GroupThreadNeverJoins) {
   // Leaked on purpose: a root abandoned by a stop from a group thread keeps
   // its state, as at process exit. Its thread runs on after this test and

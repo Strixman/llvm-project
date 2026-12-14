@@ -44,6 +44,7 @@ enum class RootStep {
   RootStarted,    ///< The root thread's first instruction.
   RootRecords,    ///< The root is about to record its start result.
   RootReported,   ///< The root has published its start result under Lock.
+  RootSleeping,   ///< The root found no work in its wait time and sleeps.
   Submitted,      ///< A job was accepted.
   RootRunning,    ///< The root popped a job and is about to run it.
   DoneStored,     ///< The root published Done.
@@ -146,6 +147,7 @@ private:
   void publishLocked();
   void fail(std::string Msg);
   void leaveLocked(uint64_t Image);
+  void wakeRootLocked();
   void waitDone(Job &J);
 
   const CPUGroup &Group;
@@ -157,6 +159,7 @@ private:
   std::atomic<bool> Closing{false};
   pthread_mutex_t Lock;
   pthread_cond_t Work;
+  std::atomic<uint64_t> WorkSeq{0}; // bumped under Lock with every Work signal
   pthread_cond_t StateChanged;
   pthread_cond_t JobDone;
   State S = State::Dormant;
