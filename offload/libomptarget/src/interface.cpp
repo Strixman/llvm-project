@@ -20,6 +20,7 @@
 #include "omptarget.h"
 
 #include "Profile.h"
+#include "Shared/CPUDomain.h"
 #include "Shared/EnvironmentVar.h"
 
 #include "Utils/ExponentialBackoff.h"
@@ -51,6 +52,15 @@ using namespace llvm::omp::target::helpers;
 // If DeviceID == OFFLOAD_DEVICE_DEFAULT, set DeviceID to the default device.
 // This step might be skipped if offload is disabled.
 bool checkDevice(int64_t &DeviceID, ident_t *Loc) {
+  // A nested launch could wait on the root executing this region. Refuse
+  // both kernels and data operations before creating any mappings.
+  if (llvm::offload::getCPUDomainDeviceNum() >= 0) {
+    REPORT()
+        << "target construct reached from inside a CPU-group device region";
+    handleTargetOutcome(false, Loc);
+    return true;
+  }
+
   if (OffloadPolicy::get(*PM).Kind == OffloadPolicy::DISABLED) {
     ODBG(ODT_Device) << "Offload is disabled";
     return true;

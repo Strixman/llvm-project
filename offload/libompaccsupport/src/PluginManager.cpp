@@ -64,13 +64,21 @@ void PluginManager::init() {
 }
 
 void PluginManager::deinitDevices() {
-  if (DevicesDeinitialized.exchange(true))
-    return;
+  llvm::SmallVector<DeviceTy *> ToDeinit;
+  {
+    auto Accessor = getExclusiveDevicesAccessor();
+    if (DevicesDeinitialized)
+      return;
+    DevicesDeinitialized = true;
+    for (DeviceTy &Device : devices(Accessor))
+      ToDeinit.push_back(&Device);
+  }
 
-  auto ExclusiveDevicesAccessor = getExclusiveDevicesAccessor();
-  for (DeviceTy &Device : devices(ExclusiveDevicesAccessor)) {
-    if (auto Err = Device.deinit())
-      REPORT() << "Failed to deinitialize device " << Device.DeviceID << ": "
+  // A tool callback or an outstanding region may query the devices while a
+  // plugin drains its work. The devices remain owned by this manager.
+  for (DeviceTy *Device : ToDeinit) {
+    if (auto Err = Device->deinit())
+      REPORT() << "Failed to deinitialize device " << Device->DeviceID << ": "
                << toString(std::move(Err));
   }
 
@@ -93,10 +101,12 @@ void PluginManager::deinit() {
 }
 
 bool PluginManager::initializeDevice(ol_device_handle_t DeviceHandle) {
-  if (DeviceIds.find(DeviceHandle) != DeviceIds.end()) {
-    auto ExclusiveDevicesAccessor = getExclusiveDevicesAccessor();
-    (*ExclusiveDevicesAccessor)[DeviceIds[DeviceHandle]]->setHasPendingImages(
-        true);
+  auto ExclusiveDevicesAccessor = getExclusiveDevicesAccessor();
+  if (DevicesDeinitialized)
+    return false;
+  auto It = DeviceIds.find(DeviceHandle);
+  if (It != DeviceIds.end()) {
+    (*ExclusiveDevicesAccessor)[It->second]->setHasPendingImages(true);
     return true;
   }
 
@@ -107,9 +117,6 @@ bool PluginManager::initializeDevice(ol_device_handle_t DeviceHandle) {
              << DeviceHandle;
     return false;
   }
-
-  // Initialize the device information for the RTL we are about to use.
-  auto ExclusiveDevicesAccessor = getExclusiveDevicesAccessor();
 
   int32_t UserId = ExclusiveDevicesAccessor->size();
 

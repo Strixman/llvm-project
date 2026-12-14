@@ -1,0 +1,69 @@
+// clang-format off
+// REQUIRES: host || riscv64-unknown-linux-gnu
+// RUN: %clang-generic -D_GNU_SOURCE %s -o %t -Wl,--no-as-needed -lomp -lomptarget
+// RUN: %libomptarget-run-generic
+// RUN: %clang-generic -D_GNU_SOURCE %s -o %t -Wl,--no-as-needed -lomptarget -lomp
+// RUN: %libomptarget-run-generic
+// RUN: env OMP_TARGET_OFFLOAD=DEFAULT %libomptarget-run-fail-generic kernel 2>&1 | %fcheck-generic
+// RUN: env OMP_TARGET_OFFLOAD=MANDATORY %libomptarget-run-fail-generic data 2>&1 | %fcheck-generic
+// CHECK: target construct reached from inside a CPU-group device region
+// clang-format on
+
+#include "../../../include/Shared/CPUDomain.h"
+#include <omp.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Exercise libomptarget with the same libomp domain as a plugin root, without
+// requiring a particular device plugin to create that root.
+static int device;
+static const char *mode;
+static int (*volatile query)(void) = omp_get_device_num;
+
+static void region(void *unused) {
+  int direct = omp_get_device_num(), indirect = query();
+  const char *uid = omp_get_uid_from_device(device);
+  fprintf(stderr, "expected %d, direct %d, indirect %d\n", device, direct,
+          indirect);
+  int x = 1;
+  if (!strcmp(mode, "kernel")) {
+#pragma omp target map(tofrom : x)
+    ++x;
+    exit(2);
+  }
+  if (!strcmp(mode, "data")) {
+#pragma omp target data map(tofrom : x)
+    ++x;
+    exit(2);
+  }
+  if (direct != device || indirect != device || !uid ||
+      omp_get_device_from_uid(uid) != device)
+    abort();
+#pragma omp parallel num_threads(2)
+  if (omp_get_device_num() != device || query() != device)
+    abort();
+}
+
+static void *root(void *arg) {
+  if (__kmpc_cpu_domain_interface.enter(device, arg, 1, NULL) ||
+      __kmpc_cpu_domain_interface.run(region, NULL))
+    abort();
+  return NULL;
+}
+
+int main(int argc, char **argv) {
+  mode = argc > 1 ? argv[1] : "";
+  int cpu = sched_getcpu();
+  if (cpu < 0 || !&__kmpc_cpu_domain_interface ||
+      __kmpc_cpu_domain_interface.prepare() || omp_get_num_devices() < 1)
+    abort();
+  for (device = 0; device < omp_get_num_devices(); ++device) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, root, &cpu) || pthread_join(t, NULL))
+      abort();
+  }
+  return omp_get_device_num() != omp_get_initial_device();
+}

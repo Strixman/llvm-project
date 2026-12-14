@@ -22,6 +22,7 @@
 #include "OpenMP/OMPT/Interface.h"
 #include "OpenMP/omp.h"
 #include "Profile.h"
+#include "Shared/CPUDomain.h"
 
 #include "llvm/ADT/SmallVector.h"
 
@@ -63,6 +64,9 @@ EXTERN int omp_get_num_devices(void) {
 EXTERN int omp_get_device_num(void) {
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
+  int Device = llvm::offload::getCPUDomainDeviceNum();
+  if (Device >= 0)
+    return Device;
   int HostDevice = omp_get_initial_device();
 
   ODBG(ODT_Interface) << "Call to " << __func__ << " returning " << HostDevice;
