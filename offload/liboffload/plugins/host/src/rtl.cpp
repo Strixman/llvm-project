@@ -609,6 +609,8 @@ struct GenELF64PluginTy final : public GenericPluginTy {
 #else
     // On x86-64 and AArch64 Linux guarantees one feature set for all CPUs,
     // so a group adds no difference and the stock check applies.
+    (void)DeviceId;
+    (void)Image;
     return "";
 #endif
   }

@@ -25,6 +25,7 @@
 
 #include "Utils/ExponentialBackoff.h"
 
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/Frontend/OpenMP/OMPConstants.h"
 
 #include <cassert>
@@ -436,6 +437,20 @@ static inline int targetKernel(ident_t *Loc, int64_t DeviceId, int32_t NumTeams,
   auto DeviceOrErr = PM->getDevice(DeviceId);
   if (!DeviceOrErr)
     FATAL_MESSAGE(DeviceId, "%s", toString(DeviceOrErr.takeError()).c_str());
+
+  // The host plugin releases the kernel image when the root finishes.
+  // Keep the runtime alive through copy-back, tool callbacks and queue
+  // destruction as well. Pair the increment and recheck with teardown,
+  // as for external synchronization.
+  bool Group = DeviceOrErr->getUid().contains("-cpugroup-");
+  if (Group)
+    ++RTLOngoingGroupLaunches;
+  llvm::scope_exit Leave([Group] {
+    if (Group)
+      --RTLOngoingGroupLaunches;
+  });
+  if (Group && !RTLAlive)
+    return OMP_TGT_FAIL;
 
   TargetAsyncInfoTy TargetAsyncInfo(*DeviceOrErr);
   AsyncInfoTy &AsyncInfo = TargetAsyncInfo;

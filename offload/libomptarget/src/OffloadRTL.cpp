@@ -16,6 +16,7 @@
 #include "PluginManager.h"
 
 #include "Profile.h"
+#include "Shared/CPUDomain.h"
 #include "Shared/Debug.h"
 
 #include <thread>
@@ -40,6 +41,7 @@ static void teardownRuntime();
 static void shutdownCallback(void *);
 std::atomic<bool> RTLAlive{false};
 std::atomic<int> RTLOngoingSyncs{0};
+std::atomic<int> RTLOngoingGroupLaunches{0};
 OmpPluginManager *PM = nullptr;
 
 /// Check deleted and deprecated features, such as environment variables.
@@ -61,7 +63,11 @@ static void teardownRuntimeLocked() {
   ODBG(ODT_Deinit) << "Tearing down offload library!";
   // RTL deinitialization has started
   RTLAlive = false;
-  while (RTLOngoingSyncs > 0) {
+  // An exit from a group worker must not wait for its own launcher.
+  // Keep the existing external synchronization contract independent.
+  bool DrainGroups =
+      RTLOngoingGroupLaunches > 0 && llvm::offload::getCPUDomainDeviceNum() < 0;
+  while (RTLOngoingSyncs > 0 || (DrainGroups && RTLOngoingGroupLaunches > 0)) {
     ODBG(ODT_Sync) << "Waiting for ongoing syncs to finish, count:"
                    << RTLOngoingSyncs.load();
     std::this_thread::sleep_for(std::chrono::milliseconds(100));

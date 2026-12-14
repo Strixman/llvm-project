@@ -30,6 +30,9 @@ extern llvm::omp::target::OmpPluginManager *PM;
 extern std::atomic<bool> RTLAlive; // Indicates if the RTL has been initialized
 extern std::atomic<int> RTLOngoingSyncs; // Counts ongoing external syncs
 
+// Launchers still using queues after their CPU group kernel has returned.
+extern std::atomic<int> RTLOngoingGroupLaunches;
+
 /// Initialize the plugin manager and OpenMP runtime.
 void initRuntime();
 

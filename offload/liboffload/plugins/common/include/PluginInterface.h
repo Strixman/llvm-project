@@ -910,7 +910,7 @@ struct GenericDeviceTy : public DeviceAllocatorTy {
   /// Check an image before loadBinary does anything with it, before any
   /// compilation and before any of its code can run. The default accepts
   /// every image.
-  virtual Error checkImageBeforeLoad(StringRef TgtImage) {
+  virtual Error checkImageBeforeLoad(StringRef /*TgtImage*/) {
     return Error::success();
   }
 
@@ -1522,7 +1522,7 @@ struct GenericPluginTy {
   /// Indicate if device \p DeviceID accepts bitcode images, which the plugin
   /// would compile before loading them. Called after the bitcode's target
   /// matched; the default accepts them.
-  virtual Expected<bool> isBitcodeCompatible(uint32_t DeviceID) const {
+  virtual Expected<bool> isBitcodeCompatible(uint32_t /*DeviceID*/) const {
     return true;
   }
 
