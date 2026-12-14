@@ -4554,6 +4554,7 @@ extern void __kmp_do_initialize_hidden_helper_threads();
 extern void __kmp_hidden_helper_threads_initz_wait();
 extern void __kmp_hidden_helper_initz_release();
 extern void __kmp_hidden_helper_threads_deinitz_wait();
+extern void __kmp_hidden_helper_threads_join();
 extern void __kmp_hidden_helper_threads_deinitz_release();
 extern void __kmp_hidden_helper_main_thread_wait();
 extern void __kmp_hidden_helper_worker_thread_wait();

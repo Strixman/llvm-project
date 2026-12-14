@@ -1304,9 +1304,13 @@ static void __kmp_atfork_parent(void) {
 /* Reset the library so execution in the child starts "all over again" with
    clean data structures in initial states.  Don't worry about freeing memory
    allocated by parent, just abandon it to be safe. */
+static void __kmp_hidden_helper_forget_root();
+
 static void __kmp_atfork_child(void) {
   __kmp_release_bootstrap_lock(&__kmp_forkjoin_lock);
   __kmp_release_bootstrap_lock(&__kmp_initz_lock);
+  // The parent's hidden helper root does not exist in the child.
+  __kmp_hidden_helper_forget_root();
   /* TODO make sure this is done right for nested/sibling */
   // ATT:  Memory leaks are here? TODO: Check it and fix.
   /* KMP_ASSERT( 0 ); */
@@ -2759,14 +2763,29 @@ volatile int hidden_helper_main_thread_signaled = FALSE;
 // that when multiple signals are sent at the same time, only one thread might
 // be waken.
 sem_t hidden_helper_task_sem;
+
+// The hidden helper root thread, joined when the team stops so that a restart
+// or the end of the runtime never races with its thread-local cleanup.
+pthread_t hidden_helper_root_handle;
+bool hidden_helper_root_joinable = false;
 } // namespace
 
 void __kmp_hidden_helper_worker_thread_wait() {
-  int status = sem_wait(&hidden_helper_task_sem);
-  KMP_CHECK_SYSFAIL("sem_wait", status);
+  // A signal can interrupt the wait; that is not an error.
+  int status;
+  do {
+    status = sem_wait(&hidden_helper_task_sem);
+  } while (status != 0 && errno == EINTR);
+  KMP_CHECK_SYSFAIL("sem_wait", status ? errno : 0);
 }
 
 void __kmp_do_initialize_hidden_helper_threads() {
+  // Start unsignaled. After fork() the child inherits the parent's flags, and
+  // a stale TRUE would let the waiter return before the helpers exist.
+  TCW_4(hidden_helper_initz_signaled, FALSE);
+  TCW_4(hidden_helper_deinitz_signaled, FALSE);
+  TCW_4(hidden_helper_main_thread_signaled, FALSE);
+
   // Initialize condition variable
   int status =
       pthread_cond_init(&hidden_helper_threads_initz_cond_var, nullptr);
@@ -2792,15 +2811,48 @@ void __kmp_do_initialize_hidden_helper_threads() {
   KMP_CHECK_SYSFAIL("sem_init", status);
 
   // Create a new thread to finish initialization
-  pthread_t handle;
   status = pthread_create(
-      &handle, nullptr,
+      &hidden_helper_root_handle, nullptr,
       [](void *) -> void * {
         __kmp_hidden_helper_threads_initz_routine();
         return nullptr;
       },
       nullptr);
   KMP_CHECK_SYSFAIL("pthread_create", status);
+  hidden_helper_root_joinable = true;
+}
+
+static void __kmp_hidden_helper_forget_root() {
+  hidden_helper_root_joinable = false;
+}
+
+void __kmp_hidden_helper_threads_join() {
+  if (!hidden_helper_root_joinable)
+    return;
+  hidden_helper_root_joinable = false;
+  if (pthread_equal(pthread_self(), hidden_helper_root_handle)) {
+    pthread_detach(hidden_helper_root_handle);
+    return;
+  }
+  int status = pthread_join(hidden_helper_root_handle, nullptr);
+  KMP_CHECK_SYSFAIL("pthread_join", status);
+
+  // Every helper thread has left the waits that use these objects; destroy
+  // them so that a restart initializes them exactly once again.
+  status = pthread_cond_destroy(&hidden_helper_threads_initz_cond_var);
+  KMP_CHECK_SYSFAIL("pthread_cond_destroy", status);
+  status = pthread_cond_destroy(&hidden_helper_threads_deinitz_cond_var);
+  KMP_CHECK_SYSFAIL("pthread_cond_destroy", status);
+  status = pthread_cond_destroy(&hidden_helper_main_thread_cond_var);
+  KMP_CHECK_SYSFAIL("pthread_cond_destroy", status);
+  status = pthread_mutex_destroy(&hidden_helper_threads_initz_lock);
+  KMP_CHECK_SYSFAIL("pthread_mutex_destroy", status);
+  status = pthread_mutex_destroy(&hidden_helper_threads_deinitz_lock);
+  KMP_CHECK_SYSFAIL("pthread_mutex_destroy", status);
+  status = pthread_mutex_destroy(&hidden_helper_main_thread_lock);
+  KMP_CHECK_SYSFAIL("pthread_mutex_destroy", status);
+  status = sem_destroy(&hidden_helper_task_sem);
+  KMP_CHECK_SYSFAIL("sem_destroy", status ? errno : 0);
 }
 
 void __kmp_hidden_helper_threads_initz_wait() {
@@ -2809,7 +2861,8 @@ void __kmp_hidden_helper_threads_initz_wait() {
   int status = pthread_mutex_lock(&hidden_helper_threads_initz_lock);
   KMP_CHECK_SYSFAIL("pthread_mutex_lock", status);
 
-  if (!TCR_4(hidden_helper_initz_signaled)) {
+  // Loop: pthread_cond_wait may wake spuriously.
+  while (!TCR_4(hidden_helper_initz_signaled)) {
     status = pthread_cond_wait(&hidden_helper_threads_initz_cond_var,
                                &hidden_helper_threads_initz_lock);
     KMP_CHECK_SYSFAIL("pthread_cond_wait", status);
@@ -2839,7 +2892,8 @@ void __kmp_hidden_helper_main_thread_wait() {
   int status = pthread_mutex_lock(&hidden_helper_main_thread_lock);
   KMP_CHECK_SYSFAIL("pthread_mutex_lock", status);
 
-  if (!TCR_4(hidden_helper_main_thread_signaled)) {
+  // Loop: pthread_cond_wait may wake spuriously.
+  while (!TCR_4(hidden_helper_main_thread_signaled)) {
     status = pthread_cond_wait(&hidden_helper_main_thread_cond_var,
                                &hidden_helper_main_thread_lock);
     KMP_CHECK_SYSFAIL("pthread_cond_wait", status);
@@ -2876,7 +2930,8 @@ void __kmp_hidden_helper_threads_deinitz_wait() {
   int status = pthread_mutex_lock(&hidden_helper_threads_deinitz_lock);
   KMP_CHECK_SYSFAIL("pthread_mutex_lock", status);
 
-  if (!TCR_4(hidden_helper_deinitz_signaled)) {
+  // Loop: pthread_cond_wait may wake spuriously.
+  while (!TCR_4(hidden_helper_deinitz_signaled)) {
     status = pthread_cond_wait(&hidden_helper_threads_deinitz_cond_var,
                                &hidden_helper_threads_deinitz_lock);
     KMP_CHECK_SYSFAIL("pthread_cond_wait", status);
@@ -2899,6 +2954,10 @@ void __kmp_hidden_helper_threads_deinitz_release() {
   KMP_CHECK_SYSFAIL("pthread_mutex_unlock", status);
 }
 #else // KMP_OS_LINUX
+static void __kmp_hidden_helper_forget_root() {}
+
+void __kmp_hidden_helper_threads_join() {}
+
 void __kmp_hidden_helper_worker_thread_wait() {
   KMP_ASSERT(0 && "Hidden helper task is not supported on this OS");
 }
