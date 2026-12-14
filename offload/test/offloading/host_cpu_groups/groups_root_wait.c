@@ -7,8 +7,10 @@
 
 // A group root waits for its next region as libomp's threads do: it spins
 // for the block time, then sleeps; under the passive policy it sleeps at
-// once. Measured as the root thread's CPU time while the program sleeps
-// 300 ms after a region.
+// once. While the program sleeps 300 ms after a region, the root's scheduler
+// state is sampled 20 times: a spinning root is always runnable (R), even when
+// other programs share its CPUs; a sleeping root waits (S). CPU time would
+// depend on the machine's load.
 
 // CHECK: root waited as the policy says
 
@@ -16,9 +18,9 @@
 #include <dirent.h>
 #include <time.h>
 
-// CPU time of the thread named omp-a, in milliseconds, or -1.
-static double root_cpu_ms(void) {
-  double ms = -1;
+// The scheduler state of the thread named omp-a ('R', 'S', ...), or 0.
+static char root_state(void) {
+  char state = 0;
   DIR *d = opendir("/proc/self/task");
   GROUPS_CHECK(d);
   for (struct dirent *e; (e = readdir(d));) {
@@ -40,17 +42,13 @@ static double root_cpu_ms(void) {
     size_t n = fread(stat, 1, sizeof(stat) - 1, f);
     fclose(f);
     stat[n] = 0;
-    // Fields 14 and 15 (utime, stime) follow the command in parentheses.
+    // The state follows the command in parentheses.
     char *p = strrchr(stat, ')');
-    GROUPS_CHECK(p);
-    unsigned long utime, stime;
-    GROUPS_CHECK(sscanf(p + 2,
-                        "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu",
-                        &utime, &stime) == 2);
-    ms = (utime + stime) * 1000.0 / sysconf(_SC_CLK_TCK);
+    GROUPS_CHECK(p && p[1] == ' ');
+    state = p[2];
   }
   closedir(d);
-  return ms;
+  return state;
 }
 
 int main(int argc, char **argv) {
@@ -61,16 +59,20 @@ int main(int argc, char **argv) {
 #pragma omp target device(d) map(from : on_host)
   on_host = omp_is_initial_device();
   GROUPS_CHECK(!on_host);
-  double before = root_cpu_ms();
-  GROUPS_CHECK(before >= 0);
-  struct timespec t = {0, 300 * 1000 * 1000};
-  while (nanosleep(&t, &t))
-    ;
-  double used = root_cpu_ms() - before;
-  printf("root CPU time while idle for 300 ms: %.0f ms\n", used);
-  // Spinning: most of the 300 ms, allowing for a busy machine. Sleeping:
-  // at most a few clock ticks.
-  GROUPS_CHECK(spin ? used >= 100 : used <= 30);
+  int running = 0, waiting = 0;
+  for (int i = 0; i < 20; ++i) {
+    struct timespec t = {0, 15 * 1000 * 1000};
+    while (nanosleep(&t, &t))
+      ;
+    char state = root_state();
+    GROUPS_CHECK(state != 0);
+    running += state == 'R';
+    waiting += state == 'S';
+  }
+  printf("root state over 300 ms: %d of 20 running, %d waiting\n", running,
+         waiting);
+  fflush(stdout);
+  GROUPS_CHECK(spin ? running >= 18 : waiting >= 18);
   int value = 0;
 #pragma omp target device(d) map(from : value)
   value = 42;
