@@ -1,10 +1,10 @@
-// RUN: %libomp-compile -D_GNU_SOURCE && %libomp-run 200000 0
+// RUN: %libomp-compile -D_GNU_SOURCE && %libomp-run default 0
 // RUN: env KMP_BLOCKTIME=200us %libomp-run 200 0
 // RUN: env KMP_BLOCKTIME=200ms %libomp-run 200000 0
 // RUN: env KMP_BLOCKTIME=40 OMP_WAIT_POLICY=passive %libomp-run 40000 0
 // RUN: env OMP_WAIT_POLICY=passive %libomp-run 0 0
 // RUN: env KMP_BLOCKTIME=infinite %libomp-run -1 0
-// RUN: env OMP_STACKSIZE=3M %libomp-run 200000 3145728
+// RUN: env OMP_STACKSIZE=3M %libomp-run default 3145728
 // REQUIRES: linux, affinity
 
 // The CPU-domain interface table: its version and size, the identity of the
@@ -14,13 +14,29 @@
 
 #include "cpu_domain.h"
 #include <pthread.h>
+#include <string.h>
+#if defined(__i386__) || defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 void __kmpc_fork_call(void *, int, void *, ...);
+
+// Match KMP_DEFAULT_BLOCKTIME independently of the table under test.
+static int default_wait_us(void) {
+#if defined(__i386__) || defined(__x86_64__)
+  unsigned a, b, c, d;
+  if (__get_cpuid_max(0, NULL) > 7 && __get_cpuid_count(7, 0, &a, &b, &c, &d) &&
+      (d & (1u << 15)))
+    return 0;
+#endif
+  return 200000;
+}
 
 int main(int argc, char **argv) {
   if (argc < 3)
     return EXIT_FAILURE;
-  int want_wait = atoi(argv[1]);
+  int want_wait =
+      !strcmp(argv[1], "default") ? default_wait_us() : atoi(argv[1]);
   long want_stack = atol(argv[2]);
   CHECK(DOMAIN_API->version == 1, "unexpected interface version");
   CHECK(DOMAIN_API->size == sizeof(cpu_domain_interface_t),

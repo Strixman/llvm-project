@@ -9,9 +9,13 @@
 
 #include "cpu_domain.h"
 #include <dirent.h>
+#include <errno.h>
 #include <pthread.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 static int domain_cpu;
+static int root_tid;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
 static int entered, may_exit;
@@ -36,6 +40,7 @@ static void region(void *arg) {
 }
 
 static void *short_root(void *arg) {
+  root_tid = syscall(SYS_gettid);
   CHECK(cpu_domain_enter(*(int *)arg, &domain_cpu, 1, NULL) == 0,
         "enter failed");
   CHECK(cpu_domain_run(region, arg) == 0, "run failed");
@@ -59,7 +64,16 @@ static void cycle(int device) {
   pthread_t t;
   if (pthread_create(&t, 0, short_root, &device) != 0)
     abort();
-  pthread_join(t, 0);
+  if (pthread_join(t, 0))
+    abort();
+  // The join can finish before Linux removes the task from procfs. Wait
+  // for this root specifically so a leaked worker still changes the count.
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/self/task/%d", root_tid);
+  while (access(path, F_OK) == 0)
+    sched_yield();
+  if (errno != ENOENT)
+    abort();
 }
 
 int main(void) {
