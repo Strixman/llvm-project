@@ -686,6 +686,44 @@ OpenMP run-time library during program execution.
 
 **Default:** `true`
 
+### CPU domains for offload device roots
+
+A CPU domain lets a thread outside any OpenMP team become the initial thread of
+an offload device whose OpenMP threads stay on a given set of CPUs. It is an
+internal mechanism, used by the host plugin's CPU groups
+(`LIBOMPTARGET_HOST_CPU_GROUPS`, see the `libomptarget` section); programs do
+not call it. libomp exports it as one table, `__kmpc_cpu_domain_interface`. The
+table starts with its version and size, and a caller uses an entry only if it
+knows the version and the size covers that entry; later versions only append
+entries.
+
+Each region of a domain starts from the device's initial state (ICVs, the
+thread-count list, the default allocator and pending clauses), and its tasks
+finish before the region returns. A domain's team sizes come from the device's
+own variables, never from the host's: `OMP_NUM_THREADS_DEV_<n>`, else
+`OMP_NUM_THREADS_DEV`, else `OMP_NUM_THREADS_ALL`, else the number of CPUs in
+the domain, with every level of a nested list. `OMP_NUM_TEAMS` and
+`OMP_TEAMS_THREAD_LIMIT` work the same way with their `_DEV_<n>`, `_DEV` and
+`_ALL` forms. Hidden helper threads are started only by host threads, as
+without domains, so they never run on a domain's CPUs. A hard pause
+(`omp_pause_resource_all(omp_pause_hard)`) is refused while a domain's root
+thread lives. CPU domains need the shared libomp: groups are refused when a
+program links libomp statically.
+
+Thread counts that libomp keeps for the whole process are not per domain:
+
+- `OMP_DYNAMIC=true` sizes a domain's team from process-wide counts, so load
+  elsewhere can make it smaller than the domain, never larger than requested.
+- `KMP_DEVICE_THREAD_LIMIT` (`KMP_ALL_THREADS`) is one limit for the host and
+  every domain together; a host team can be cut by threads that domains hold.
+  `OMP_THREAD_LIMIT` applies per contention group, and each domain's root
+  starts one.
+- When the process holds more OpenMP threads than CPUs (its start-up CPUs plus
+  the CPUs admitted to domains), libomp switches every thread, the host's
+  included, to zero block time for the rest of the run, unless
+  `KMP_BLOCKTIME` is set. Set `KMP_BLOCKTIME` when a program oversubscribes a
+  domain on purpose.
+
 (libomptarget)=
 
 ## LLVM/OpenMP Target Host Runtime (`libomptarget`)
