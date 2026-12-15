@@ -1124,8 +1124,17 @@ image the start-up CPUs that load it cannot run (`... which the host CPUs that
 load it lack`). A refused image's constructors never run.
 
 **Memory.** Host and groups share one address space. Map clauses copy data as
-on the ordinary host device unless the program uses
-`#pragma omp requires unified_shared_memory`.
+on the ordinary host device. With `#pragma omp requires unified_shared_memory`
+in every translation unit that offloads, mapped data uses host addresses and no
+payload is copied; `close` maps, private copies and reductions may still copy.
+`omp_target_is_accessible()` keeps its ordinary answer.
+
+**Debugging.** In a build with `LIBOMPTARGET_ENABLE_DEBUG`,
+`LIBOMPTARGET_DEBUG` prints each group's CPUs, the platform and the CPUs it
+admitted, the device number, each root's start (with its stack size and wait
+time) and stop, and on RISC-V the extensions and vector length found for each
+group and for the start-up CPUs, and the extensions assumed for the whole
+machine.
 
 **Measured cost.** On a SpacemiT K3 (eight X100 cores at 2.2 GHz, eight A100
 cores at 1.8 GHz), with the default wait policy, a warm empty `target` region
