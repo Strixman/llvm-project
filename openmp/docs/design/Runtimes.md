@@ -710,6 +710,13 @@ without domains, so they never run on a domain's CPUs. A hard pause
 thread lives. CPU domains need the shared libomp: groups are refused when a
 program links libomp statically.
 
+Inside a domain, the place list is the domain's own, numbered from 0:
+`omp_get_num_places()`, the place and partition queries and `OMP_PROC_BIND`
+binding all use it. When a run of the host's places covers exactly the
+domain's CPUs, those places are used in the host's order. Otherwise the domain
+gets one place per CPU, in CPU ID order; this also covers CPUs that are not in
+the host's start-up mask, which the host's place list does not contain.
+
 Thread counts that libomp keeps for the whole process are not per domain:
 
 - `OMP_DYNAMIC=true` sizes a domain's team from process-wide counts, so load
