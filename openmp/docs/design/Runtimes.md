@@ -749,6 +749,7 @@ variables is defined below.
 > - `LIBOMPTARGET_PROFILE_GRANULARITY=<Num> (default 500, in us)`
 > - `LIBOMPTARGET_MEMORY_MANAGER_THRESHOLD=<Num>`
 > - `LIBOMPTARGET_INFO=<Num>`
+> - `LIBOMPTARGET_HOST_CPU_GROUPS=<Name>:<CPU list>[;<Name>:<CPU list>]...`
 > - `LIBOMPTARGET_HEAP_SIZE=<Num>`
 > - `LIBOMPTARGET_STACK_SIZE=<Num>`
 > - `LIBOMPTARGET_MAP_FORCE_ATOMIC=[TRUE/FALSE] (default TRUE)`
@@ -1051,6 +1052,103 @@ double sum(double *A, std::size_t N) {
   return sum;
 }
 ```
+
+#### LIBOMPTARGET_HOST_CPU_GROUPS
+
+**Experimental, Linux only.** Turns each named group of CPUs into a device of
+the host plugin. A region offloaded to a group runs on that group's own root
+thread, and the root and every OpenMP thread it creates stay on the group's
+CPUs. This makes CPU clusters of a heterogeneous host (big and little cores,
+or clusters with different vector lengths) usable as separate devices, each
+with its own OpenMP state. Unset or empty, the host plugin behaves as without
+this variable.
+
+```sh
+export LIBOMPTARGET_HOST_CPU_GROUPS="big:0-3;little:4-7"
+```
+
+**Syntax and validation.** `<Name>:<CPU list>` entries are separated by `;`.
+A name has 1 to 32 characters from `A-Z a-z 0-9 _ -` and appears once. A CPU
+list uses the Linux format, such as `0-3,8,10-11`. The whole variable is
+refused if any group fails a rule: an empty group or a missing `:`, a bad
+name, a CPU that is not a possible CPU of this system, a CPU in two groups, an
+offline CPU, or a CPU that is not authorized. A CPU is authorized if it is in
+the CPU set the process started with, or if the platform build of the plugin
+admits it (see below); being online never authorizes a CPU. A refused variable
+gives no host-plugin devices and prints one error naming the token and the
+rule, for example `LIBOMPTARGET_HOST_CPU_GROUPS refused: CPU 4 of group 'x' is
+not in the CPU set this process started with, and no platform admits it`.
+CPU groups need the shared libomp the program uses; with a static libomp the
+variable is refused.
+
+**Devices.** A valid variable gives one device per group, in the listed order,
+instead of the four ordinary host devices. Each device's UID is
+`<plugin>-cpugroup-<Name>`, for example `x86_64-cpugroup-big`. Find a group
+with `omp_get_device_from_uid()`, not by number: device numbers depend on the
+other plugins that found devices.
+
+**Inside a group's region.**
+
+| Query or setting | Value |
+| --- | --- |
+| `omp_get_num_procs()` | The number of CPUs in the group |
+| `omp_get_device_num()` | The group's device number |
+| `omp_is_initial_device()` | 0 |
+| Places | The group's own place list, numbered from 0 (see "CPU domains" in the `libomp` section) |
+| Team sizes and teams defaults | `OMP_NUM_THREADS_DEV_<n>`, `OMP_NUM_THREADS_DEV` or `OMP_NUM_THREADS_ALL`, else the group's CPU count; `OMP_NUM_TEAMS` and `OMP_TEAMS_THREAD_LIMIT` likewise. The host's values never apply |
+| Other ICVs, allocator, pending clauses | The host's initial values, fresh in every region |
+| `kmp_set_affinity()` | Refused |
+
+**Execution.** Regions on one group run one at a time, in arrival order;
+different groups run at the same time. The launching thread waits for its
+region, and the root waits for the next region, as libomp's own threads wait:
+they spin for the OpenMP wait time (`OMP_WAIT_POLICY`, `KMP_BLOCKTIME`), then
+sleep; `OMP_WAIT_POLICY=passive` sleeps at once. `target nowait` and `depend`
+work through libomp's target tasks. A target construct reached from inside a
+group's region (through host code it calls) is refused before any data is
+mapped, and the program stops with a message. The root's stack size follows
+`OMP_STACKSIZE`.
+
+**Processes and runtime state.** After `fork()`, group devices refuse every
+operation in the child until it calls `exec`. A hard pause
+(`omp_pause_resource_all(omp_pause_hard)`) is refused while a group's root
+lives; a soft pause works. `exit()` called inside a group's region ends the
+process without waiting for the region.
+
+**Images.** A group accepts only ELF images; a bitcode image is refused with
+`CPU group '<Name>' accepts only ELF images`. On RISC-V an image is also
+checked before it is loaded against the extensions and vector length that the
+image requires: an image that needs an extension or a vector length the
+group's CPUs lack is refused (`CPUs of group '<Name>' lack ...`), and so is an
+image the start-up CPUs that load it cannot run (`... which the host CPUs that
+load it lack`). A refused image's constructors never run.
+
+**Memory.** Host and groups share one address space. Map clauses copy data as
+on the ordinary host device unless the program uses
+`#pragma omp requires unified_shared_memory`.
+
+**Measured cost.** On a SpacemiT K3 (eight X100 cores at 2.2 GHz, eight A100
+cores at 1.8 GHz), with the default wait policy, a warm empty `target` region
+took (median of 30 paired runs, each class against the ordinary host device on
+a thread of the same class):
+
+| Group | Ordinary host device | Group device |
+| --- | --- | --- |
+| X100 (CPUs 0-7) | 4.00 us | 7.65 us |
+| A100 (CPUs 8-15) | 6.50 us | 8.23 us |
+
+The difference is the hand-off to the group's root on another CPU; an ordinary
+host device runs the region on the launching thread. A STREAM triad with 8
+threads inside a group reached 97.7% and 98.6% (X100, two runs) and 99.7%
+(A100) of the bandwidth of the same loop under libomp on the same CPUs. Under `OMP_WAIT_POLICY=passive` every hand-off
+sleeps, and a launch takes 28 us (X100) and 37 us (A100).
+
+**Adding a platform.** `offload/liboffload/plugins/host/src/CPUGroupPlatform.h`
+declares what a platform may add: CPUs outside the start-up set that the
+process may still use, a step that runs first on each root thread, and facts
+the image check needs. The plugin links exactly one implementation,
+`CPUGroupPlatformDefault.cpp` (admits nothing, prepares nothing); a platform
+replaces that file in its own build.
 
 #### LIBOMPTARGET_STACK_SIZE
 

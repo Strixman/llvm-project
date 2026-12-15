@@ -706,8 +706,8 @@ private:
                            "%s needs the shared libomp this program uses, "
                            "with CPU-domain support",
                            cpugroups::GroupsEnvVar);
-    // Initialize libomp and start its hidden helper threads on this host
-    // thread, so no group thread ever creates them.
+    // Initialize libomp on this host thread. Hidden helper threads are left
+    // to libomp: only host threads ever start them.
     if (int Rc = Table->prepare())
       return Plugin::error(ErrorCode::BACKEND_FAILURE,
                            "%s: libomp refused to prepare CPU domains (%d)",
