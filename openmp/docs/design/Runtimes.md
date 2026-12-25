@@ -1169,15 +1169,12 @@ allocators:
 | `omp_thread_mem_alloc`, or `omp_low_lat_mem_space` with `access:thread` | Private to the thread, next to the CPU it is bound to. A thread bound to several CPUs gets none. |
 | `omp_low_lat_mem_space` with `access:pteam` | Shared by the team, if the platform allows sharing and every CPU of the group is next to the memory. |
 
-K3 exposes only private blocks because its TCM cannot support atomics.
-Team requests use their fallback, including on a single pair. The optional
-`set_local_memory` entry extends the version 1 table after `cpu_allowed`.
-
 On a group with such memory, an unsatisfied request takes the allocator's
 `fallback`. This includes explicit atomic scope, pinning, blocked or interleaved
 partitioning, and access by multiple targets. If another process holds a block,
 later requests can retry acquisition after a short delay. A failed request
-does not disable the block for the life of the process.
+does not disable the block for the life of the process. The optional
+`set_local_memory` entry extends the version 1 table after `cpu_allowed`.
 
 Atomic operations may fail in a thread's private core-local memory. The host may
 be unable to access core-local memory, so do not map it or pass it to the host.
@@ -1192,6 +1189,43 @@ the thread's own, the host and other groups. A blocking routine works on the
 calling thread. An asynchronous one without unfinished dependences starts at
 once instead of at the next task scheduling point.
 
+A platform can offer a copy engine, hardware that copies while the CPUs compute.
+The generic platform has none. An asynchronous copy, or one called on the host,
+then uses it for memory it reaches and sizes that gain from it, and a CPU
+otherwise. Which memory that is depends on the platform. It can include
+core-local memory and large allocations of the device, by `omp_target_alloc()`
+or for mapped data. Memory from `malloc` may be out of its reach. Host memory
+from `llvm_omp_target_alloc_host()` or the allocator
+`llvm_omp_target_host_mem_alloc` is not, so ordinary map clauses and
+`target update` can then use the engine. Where all code can be built with
+`requires unified_shared_memory`, prefer that, since it avoids most copies.
+
+A thread can compute on one tile while the next one arrives:
+
+```c
+// Sums the tiles of a. Each thread takes every nth tile.
+#pragma omp target parallel device(dev) map(to : a[0 : size * tiles]) \
+    reduction(+ : sum)
+{
+  size_t bytes = size * sizeof(double);
+  int step = omp_get_num_threads(), t = omp_get_thread_num(), k = 0;
+  double *tile[2] = {omp_aligned_alloc(64, bytes, omp_thread_mem_alloc),
+                     omp_aligned_alloc(64, bytes, omp_thread_mem_alloc)};
+  if (t < tiles)
+    omp_target_memcpy(tile[0], a, bytes, 0, t * bytes, dev, dev);
+  for (; t < tiles; t += step, k = !k) {
+    if (t + step < tiles)
+      omp_target_memcpy_async(tile[!k], a, bytes, 0, (t + step) * bytes, dev,
+                              dev, 0, NULL);
+    for (int i = 0; i < size; ++i)
+      sum += tile[k][i];
+    #pragma omp taskwait
+  }
+  omp_free(tile[0], omp_thread_mem_alloc);
+  omp_free(tile[1], omp_thread_mem_alloc);
+}
+```
+
 **Debugging.** In a build with `LIBOMPTARGET_ENABLE_DEBUG`,
 `LIBOMPTARGET_DEBUG` prints each group's CPUs, the device number, each
 root's start (with its stack size and wait
@@ -1202,6 +1236,24 @@ machine.
 **K3 extension.** The board build can admit locked A100 CPUs. It checks
 effective user ID zero again before the per-thread unlock. The generic
 build permits only startup CPUs. Do not mix their private interfaces.
+
+Its core-local memory is the TCM of the A100 CPUs. TCM cannot support atomics, so
+the platform offers only private blocks. Team requests use their fallback,
+including on a single pair.
+
+Its copy engine is the AI DMA, which needs a kernel with the `k3dma2` driver. The
+engine reaches TCM and allocations of the device, its host memory included, of
+at least 8 MiB, up to 256 MiB per process. It takes copies of at least 8 MiB
+between addresses that are multiples of 64 bytes. Memory from `malloc` is out of
+its reach. Up to 64 MiB of freed memory is kept for later allocations. A child
+process after `fork()` cannot access these allocations.
+`LIBOMPTARGET_SPACEMIT_K3_DMA=0` turns the engine off.
+
+`LIBOMPTARGET_SPACEMIT_K3_DMA_MIN_COPY` changes the smallest copy, in bytes, and
+with it the smallest allocation, which is never below 2 MiB. A copy into or out
+of TCM is smaller than 8 MiB, so the engine takes one only with a lower value.
+That gains little: starting such a copy as a task and completing it costs an
+A100 CPU about 13 microseconds, and copying 192 KiB itself between 12 and 25.
 
 #### LIBOMPTARGET_HOST_ZERO_COPY
 

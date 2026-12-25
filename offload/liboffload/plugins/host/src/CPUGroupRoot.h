@@ -20,6 +20,7 @@
 #include "CPUGroups.h"
 
 #include "llvm/ADT/FunctionExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 
 #include <array>
 #include <atomic>
@@ -122,6 +123,9 @@ public:
   struct Stream {
     std::atomic<uint64_t> Last{0};
     std::atomic<int> Error{0};
+    /// Ticket of a copy engine's copy that follows Last, or 0. Guarded by the
+    /// mutex of the queue. Nothing is submitted here before it is complete.
+    uint64_t Copy = 0;
   };
   /// Submit work to follow everything submitted before it. With an image it is
   /// a kernel, run as one region. Never blocks on the root once that runs.
@@ -133,6 +137,9 @@ public:
   /// Wait for everything up to Sequence: for the OpenMP wait time spinning, if
   /// Spin is set, then asleep.
   void wait(uint64_t Sequence, bool Spin = true);
+  /// Wait for something nobody signals: look all the time for the OpenMP wait
+  /// time, then now and then.
+  void poll(function_ref<bool()> Done);
 
   /// Whether the caller is a thread of any CPU group. It must not wait for a
   /// root: the root may be running the caller's region.

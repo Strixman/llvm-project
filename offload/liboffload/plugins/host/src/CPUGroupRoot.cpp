@@ -489,6 +489,15 @@ void GroupRoot::wait(uint64_t Sequence, bool Spin) {
   Waiters.fetch_sub(1, std::memory_order_relaxed);
 }
 
+void GroupRoot::poll(function_ref<bool()> Done) {
+  if (spinFor(Ops.WaitTimeUs ? Ops.WaitTimeUs() : 0, /*SharedCPU=*/false, Done))
+    return;
+  do {
+    timespec Delay = {0, 50000};
+    nanosleep(&Delay, nullptr);
+  } while (!Done());
+}
+
 std::string GroupRoot::enqueue(Stream &Q, unique_function<void()> Execute,
                                uint64_t Image) {
   // A fork child may have inherited Lock in any state; touch nothing.

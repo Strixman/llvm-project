@@ -671,6 +671,42 @@ TEST(RootQueue, RootSpinsForTheWaitTime) {
   }
 }
 
+TEST(RootQueue, Poll) {
+  // Poll returns once the condition holds, under every wait policy, and does
+  // not look again after that.
+  for (int Us : {0, 200, -1}) {
+    Fake F;
+    F.WaitUs = Us;
+    GroupRoot R(F.Group, "uid", F.ops());
+    int Looks = 0;
+    R.poll([&] { return ++Looks == 20; });
+    EXPECT_EQ(Looks, 20) << Us;
+    std::atomic<bool> Done{false};
+    std::thread Other([&] {
+      std::this_thread::sleep_for(5ms);
+      Done = true;
+    });
+    R.poll([&] { return Done.load(); });
+    EXPECT_TRUE(Done) << Us;
+    Other.join();
+    EXPECT_EQ(F.Creates, 0) << Us; // needs no root
+  }
+}
+
+TEST(RootQueue, OnGroupThread) {
+  Fake F;
+  TestRoot R(F.Group, "uid", F.ops());
+  static TestRoot *Root;
+  static bool Inside;
+  Root = &R;
+  Inside = false;
+  EXPECT_FALSE(R.onGroupThread());
+  EXPECT_EQ(R.launch([](void **) { Inside = Root->onGroupThread(); }, nullptr),
+            "");
+  EXPECT_TRUE(Inside);
+  EXPECT_TRUE(R.stop());
+}
+
 TEST(RootQueue, IfIdle) {
   Fake F;
   GroupRoot R(F.Group, "uid", F.ops());
@@ -699,20 +735,6 @@ TEST(RootQueue, IfIdle) {
   EXPECT_TRUE(R.stop());
   EXPECT_TRUE(R.ifIdle(Count));
   EXPECT_EQ(Ran, 3);
-}
-
-TEST(RootQueue, OnGroupThread) {
-  Fake F;
-  TestRoot R(F.Group, "uid", F.ops());
-  static TestRoot *Root;
-  static bool Inside;
-  Root = &R;
-  Inside = false;
-  EXPECT_FALSE(R.onGroupThread());
-  EXPECT_EQ(R.launch([](void **) { Inside = Root->onGroupThread(); }, nullptr),
-            "");
-  EXPECT_TRUE(Inside);
-  EXPECT_TRUE(R.stop());
 }
 
 TEST(RootQueue, GroupThreadNeverJoins) {

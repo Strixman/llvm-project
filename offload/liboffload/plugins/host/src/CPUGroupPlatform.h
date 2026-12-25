@@ -19,6 +19,7 @@
 #include "llvm/Support/Error.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -55,6 +56,27 @@ struct LocalMemoryRegion {
   std::function<void()> Release;
 };
 std::vector<LocalMemoryRegion> platformLocalMemory(const CPUGroup &Group);
+
+/// Hardware that copies memory while the CPUs do something else. Any thread of
+/// the process may use it, but never a fork child.
+class CopyEngine {
+public:
+  enum class Status { Running, Done, Failed };
+
+  virtual ~CopyEngine() = default;
+  /// Start to copy, and return a nonzero ticket for query(). Returns 0, having
+  /// done nothing, if a CPU has to do this copy or does it faster.
+  virtual uint64_t start(void *Dst, const void *Src, size_t Size) = 0;
+  /// The state of a copy, without waiting. Neither range may be reused while it
+  /// is Running. Any other answer is final and ends the ticket.
+  virtual Status query(uint64_t Ticket) = 0;
+  /// Memory that the engine can reach, or null if ordinary memory should do.
+  virtual void *allocate(size_t Size) = 0;
+  /// Free memory that came from allocate(). False if Ptr did not.
+  virtual bool free(void *Ptr) = 0;
+};
+/// The engine, which is never destroyed, or null.
+CopyEngine *platformCopyEngine();
 } // namespace llvm::offload::plugin::cpugroups
 
 #endif // OFFLOAD_PLUGINS_HOST_CPUGROUPPLATFORM_H

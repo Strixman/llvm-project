@@ -807,6 +807,39 @@ static bool __kmp_track_children_task(kmp_taskdata_t *taskdata) {
   return ret;
 }
 
+#if KMP_CPU_DOMAINS_SUPPORTED
+// __kmp_requeue_target_task: in a CPU domain, put a target task whose data is
+// still moving back into the deque of the calling thread. Other threads are
+// left alone, and at the head it comes after the tasks this thread can run.
+// __kmp_remove_my_task finds it there even if a task above must not run yet.
+//
+// This thread then does not steal until the task is complete. That is fine only
+// because target tasks in a domain never launch a kernel: a copy ends without
+// help from other tasks, while a kernel may wait for one that is still queued.
+//
+// Returns false if there is no deque or no room in it.
+static bool __kmp_requeue_target_task(kmp_int32 gtid,
+                                      kmp_taskdata_t *taskdata) {
+  kmp_task_team_t *task_team = taskdata->td_task_team;
+  kmp_thread_data_t *thread_data =
+      &task_team->tt.tt_threads_data[__kmp_tid_from_gtid(gtid)];
+  if (thread_data->td.td_deque == NULL)
+    return false;
+  __kmp_acquire_bootstrap_lock(&thread_data->td.td_deque_lock);
+  bool has_room =
+      TCR_4(thread_data->td.td_deque_ntasks) < TASK_DEQUE_SIZE(thread_data->td);
+  if (has_room) {
+    thread_data->td.td_deque_head =
+        (thread_data->td.td_deque_head - 1) & TASK_DEQUE_MASK(thread_data->td);
+    thread_data->td.td_deque[thread_data->td.td_deque_head] = taskdata;
+    TCW_4(thread_data->td.td_deque_ntasks,
+          TCR_4(thread_data->td.td_deque_ntasks) + 1);
+  }
+  __kmp_release_bootstrap_lock(&thread_data->td.td_deque_lock);
+  return has_room;
+}
+#endif
+
 // __kmp_task_finish: bookkeeping to do when a task finishes execution
 //
 // gtid: global thread ID for calling thread
@@ -928,7 +961,10 @@ static void __kmp_task_finish(kmp_int32 gtid, kmp_task_t *task,
       __ompt_task_finish(task, resumed_task, ompt_task_switch);
     }
 #endif
-    __kmpc_give_task(task, __kmp_tid_from_gtid(gtid));
+#if KMP_CPU_DOMAINS_SUPPORTED
+    if (!thread->th.th_domain || !__kmp_requeue_target_task(gtid, taskdata))
+#endif
+      __kmpc_give_task(task, __kmp_tid_from_gtid(gtid));
     if (KMP_HIDDEN_HELPER_THREAD(gtid))
       __kmp_hidden_helper_worker_thread_signal();
     completed = false;
@@ -2895,6 +2931,21 @@ static kmp_task_t *__kmp_remove_my_task(kmp_info_t *thread, kmp_int32 gtid,
 
   if (!__kmp_task_is_allowed(gtid, is_constrained, taskdata,
                              thread->th.th_current_task)) {
+#if KMP_CPU_DOMAINS_SUPPORTED
+    // The tasks below that one may include a target task whose data is still
+    // moving. No other thread has to complete it, so it must not get stuck.
+    // See __kmp_requeue_target_task.
+    kmp_uint32 head = thread_data->td.td_deque_head;
+    taskdata = thread_data->td.td_deque[head];
+    if (thread->th.th_domain && taskdata->td_target_data.async_handle != NULL) {
+      thread_data->td.td_deque_head =
+          (head + 1) & TASK_DEQUE_MASK(thread_data->td);
+      TCW_4(thread_data->td.td_deque_ntasks,
+            thread_data->td.td_deque_ntasks - 1);
+      __kmp_release_bootstrap_lock(&thread_data->td.td_deque_lock);
+      return KMP_TASKDATA_TO_TASK(taskdata);
+    }
+#endif
     // The TSC does not allow to steal victim task
     __kmp_release_bootstrap_lock(&thread_data->td.td_deque_lock);
     KA_TRACE(10,

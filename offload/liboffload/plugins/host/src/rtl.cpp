@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -111,6 +112,65 @@ localMemoryRegions(const CPUGroup &Group) {
   }
 #endif
   return cpugroups::platformLocalMemory(Group);
+}
+
+#ifdef OMPTARGET_DEBUG
+/// A copy engine for tests. It copies only when a copy is about to complete, at
+/// the given query, so that whoever does not wait for it sees old data.
+class TestCopyEngine final : public cpugroups::CopyEngine {
+  struct Copy {
+    void *Dst;
+    const void *Src;
+    size_t Size;
+    unsigned Queries;
+  };
+  const unsigned Queries;
+  const bool Fail;
+  std::mutex Lock;
+  uint64_t Last = 0;
+  std::map<uint64_t, Copy> Copies;
+
+public:
+  TestCopyEngine(unsigned Queries, bool Fail) : Queries(Queries), Fail(Fail) {}
+  uint64_t start(void *Dst, const void *Src, size_t Size) override {
+    if (Size < 4096)
+      return 0;
+    std::lock_guard<std::mutex> Guard(Lock);
+    ODBG(OLDT_DataTransfer) << "test copy engine: " << Size << " bytes";
+    Copies[++Last] = {Dst, Src, Size, Queries};
+    return Last;
+  }
+  Status query(uint64_t Ticket) override {
+    std::lock_guard<std::mutex> Guard(Lock);
+    auto It = Copies.find(Ticket);
+    if (It->second.Queries && --It->second.Queries)
+      return Status::Running;
+    if (!Fail)
+      std::memcpy(It->second.Dst, It->second.Src, It->second.Size);
+    Copies.erase(It);
+    return Fail ? Status::Failed : Status::Done;
+  }
+  void *allocate(size_t) override { return nullptr; }
+  bool free(void *) override { return false; }
+};
+#endif
+
+/// The copy engine of this process, or null. In builds with debug support, for
+/// tests, LIBOMPTARGET_HOST_CPU_GROUP_TEST_COPY=<queries>[:fail] puts one in
+/// its place whose copies complete, or fail, at that query.
+static cpugroups::CopyEngine *copyEngine() {
+#ifdef OMPTARGET_DEBUG
+  if (const char *Value = getenv("LIBOMPTARGET_HOST_CPU_GROUP_TEST_COPY")) {
+    StringRef Env = Value;
+    bool Fail = Env.consume_back(":fail");
+    unsigned Queries = 0;
+    if (!Env.getAsInteger(10, Queries)) {
+      static auto *Engine = new TestCopyEngine(Queries, Fail);
+      return Engine;
+    }
+  }
+#endif
+  return cpugroups::platformCopyEngine();
 }
 
 #endif
@@ -253,6 +313,7 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
           localMemoryRegions(*Group),
           hasCPULocalMemory(T) ? T.set_local_memory : nullptr);
       Root = std::make_unique<GroupRoot>(*Group, getDeviceUid(), rootOps());
+      Engine = copyEngine();
       // The root, not this device: both can outlive it (see deinitImpl).
       LocalMem->setIfIdle([R = Root.get()](const std::function<void()> &Fn) {
         return R->ifIdle(Fn);
@@ -412,7 +473,7 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     return Image;
   }
 
-  /// Allocate memory that std::free can release.
+  /// Allocate memory that std::free can release, unless a copy engine has some.
   Expected<void *> allocate(size_t Size, ol_alloc_type_t Kind,
                             size_t /* Alignment */) override {
 #ifdef OMPTARGET_HOST_CPU_GROUPS
@@ -424,6 +485,10 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
       return nullptr;
 
     void *MemAlloc = nullptr;
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Engine && (MemAlloc = Engine->allocate(Size)))
+      return MemAlloc;
+#endif
     switch (Kind) {
     case OL_ALLOC_TYPE_DEVICE:
     case OL_ALLOC_TYPE_HOST:
@@ -445,8 +510,13 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     return MemAlloc;
   }
 
-  /// Free the memory. Use std::free in all cases.
+  /// Free the memory.
   Error free(void *TgtPtr, ol_alloc_type_t Kind) override {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    // A fork child must not ask the engine whose memory this is. Leave it.
+    if (Engine && (GroupRoot::inForkChild() || Engine->free(TgtPtr)))
+      return Plugin::success();
+#endif
     std::free(TgtPtr);
     return Plugin::success();
   }
@@ -468,12 +538,34 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
   }
 
 #ifdef OMPTARGET_HOST_CPU_GROUPS
+  /// Complete the copy that the engine does for this stream, if any. The caller
+  /// holds the mutex of the queue. False if it still runs and Wait is not set.
+  Expected<bool> finishCopy(GroupRoot::Stream &Q, bool Wait) {
+    using Status = cpugroups::CopyEngine::Status;
+    if (!Q.Copy)
+      return true;
+    Status S = Engine->query(Q.Copy);
+    if (S == Status::Running && !Wait)
+      return false;
+    if (S == Status::Running)
+      Root->poll(
+          [&] { return (S = Engine->query(Q.Copy)) != Status::Running; });
+    Q.Copy = 0;
+    if (S == Status::Failed)
+      return Plugin::error(ErrorCode::BACKEND_FAILURE,
+                           "CPU group '%s': the copy engine failed to copy",
+                           Group->Name.c_str());
+    return true;
+  }
+
   Error submit(AsyncInfoWrapperTy &Async, unique_function<void()> Work,
                uint64_t Image = 0, bool MayInline = false) {
     auto *Info = static_cast<__tgt_async_info *>(Async);
     std::lock_guard<std::mutex> Guard(Info->Mutex);
     auto *Q = Async.getQueueAs<GroupRoot::Stream *>();
     assert(Q && "missing group stream");
+    if (auto Err = finishCopy(*Q, /*Wait=*/true).takeError())
+      return Err;
     // A region cannot hand anything to its root, which runs the region. All
     // groups share one address space, so its threads can copy and fill.
     MayInline |= !Image && Root->onGroupThread();
@@ -512,6 +604,17 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
   Error copy(void *Dst, const void *Src, int64_t Size,
              AsyncInfoWrapperTy &Async) {
 #ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Engine && Async.hasQueue() && !GroupRoot::inForkChild()) {
+      auto *Info = static_cast<__tgt_async_info *>(Async);
+      std::lock_guard<std::mutex> Guard(Info->Mutex);
+      auto &Q = *Async.getQueueAs<GroupRoot::Stream *>();
+      if (auto Err = finishCopy(Q, /*Wait=*/true).takeError())
+        return Err;
+      // The engine knows nothing of the work this copy may have to follow.
+      if (Root->complete(Q.Last.load(std::memory_order_acquire)) &&
+          (Q.Copy = Engine->start(Dst, Src, Size)))
+        return Plugin::success();
+    }
     // A small transfer costs less than a hand-off, so do it here unless it has
     // to follow work of this queue. For larger ones the group's own CPUs then
     // are the first to touch new pages.
@@ -588,11 +691,16 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
       if (Poll && !Root->complete(Last))
         return Plugin::success();
       Root->wait(Last);
+      auto Copied = finishCopy(*Q, /*Wait=*/!Poll);
+      if (Copied && !*Copied)
+        return Plugin::success();
       int Rc = Q->Error.load(std::memory_order_relaxed);
       if (Release) {
         delete Q;
         Info.Queue = nullptr;
       }
+      if (!Copied)
+        return Copied.takeError();
       if (Rc)
         return Plugin::error(ErrorCode::BACKEND_FAILURE,
                              "libomp could not run the region (%d)", Rc);
@@ -637,9 +745,15 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
   Error recordEventImpl(void *Event, AsyncInfoWrapperTy &Async,
                         bool EnableProfiling) override {
 #ifdef OMPTARGET_HOST_CPU_GROUPS
-    if (Event && Async.hasQueue())
-      static_cast<GroupEvent *>(Event)->Sequence =
-          Async.getQueueAs<GroupRoot::Stream *>()->Last.load();
+    if (Event && Async.hasQueue()) {
+      auto *Info = static_cast<__tgt_async_info *>(Async);
+      std::lock_guard<std::mutex> Guard(Info->Mutex);
+      auto &Q = *Async.getQueueAs<GroupRoot::Stream *>();
+      // An event stands for jobs of the root only.
+      if (auto Err = finishCopy(Q, /*Wait=*/true).takeError())
+        return Err;
+      static_cast<GroupEvent *>(Event)->Sequence = Q.Last.load();
+    }
 #endif
     return Plugin::success();
   }
@@ -661,8 +775,15 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
   }
   Expected<bool> hasPendingWorkImpl(AsyncInfoWrapperTy &Async) override {
 #ifdef OMPTARGET_HOST_CPU_GROUPS
-    if (Root && Async.hasQueue())
-      return !Root->complete(Async.getQueueAs<GroupRoot::Stream *>()->Last);
+    if (Root && Async.hasQueue()) {
+      auto *Info = static_cast<__tgt_async_info *>(Async);
+      std::lock_guard<std::mutex> Guard(Info->Mutex);
+      auto &Q = *Async.getQueueAs<GroupRoot::Stream *>();
+      auto Copied = finishCopy(Q, /*Wait=*/false);
+      if (!Copied)
+        return Copied.takeError();
+      return !*Copied || !Root->complete(Q.Last);
+    }
 #endif
     return false;
   }
@@ -782,6 +903,8 @@ private:
   cpugroups::RootOps rootOps() const;
   std::unique_ptr<GroupRoot> Root;
   std::unique_ptr<cpugroups::LocalMemory> LocalMem;
+  /// Set for CPU groups only, and only if there is one.
+  cpugroups::CopyEngine *Engine = nullptr;
 #endif
 
   /// The CPU group this device runs on, or null for a stock host device.

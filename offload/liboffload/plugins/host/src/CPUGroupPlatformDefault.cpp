@@ -30,4 +30,5 @@ const char *platformName() { return "generic"; }
 std::vector<LocalMemoryRegion> platformLocalMemory(const CPUGroup &) {
   return {};
 }
+CopyEngine *platformCopyEngine() { return nullptr; }
 } // namespace llvm::offload::plugin::cpugroups

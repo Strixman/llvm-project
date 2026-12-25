@@ -23,6 +23,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "CPUGroupPlatform.h"
+#include "CPUGroupSpacemitK3DMA.h"
 #include "CPUGroups.h"
 
 #include "Shared/Debug.h"
@@ -348,14 +349,21 @@ void *acquireTCM(uint32_t Id, size_t Size) {
     return nullptr;
   }
   void *Mem = mapTCM(Id, Size);
-  if (Mem)
+  if (Mem) {
     zeroTCM(Mem, Size); // what the last owner left
-  else if (Lib.ForceRelease(Id) != 0)
+    if (SpacemitK3DMA *DMA = SpacemitK3DMA::get())
+      DMA->addTCM(Mem, Size);
+  } else if (Lib.ForceRelease(Id) != 0)
     MESSAGE("spacemit-k3: failed to return unmapped TCM block %u", Id);
   return Mem;
 }
 
 void releaseTCM(uint32_t Id, void *Mem, size_t Size) {
+  if (SpacemitK3DMA *DMA = SpacemitK3DMA::get(); DMA && !DMA->removeTCM(Mem)) {
+    MESSAGE("spacemit-k3: a DMA copy still uses TCM block %u; not returned",
+            Id);
+    return;
+  }
   zeroTCM(Mem, Size);
   if (munmap(Mem, Size) != 0) {
     MESSAGE("spacemit-k3: failed to unmap TCM block %u: %s", Id,
@@ -422,4 +430,6 @@ std::vector<LocalMemoryRegion> platformLocalMemory(const CPUGroup &Group) {
   }
   return Regions;
 }
+
+CopyEngine *platformCopyEngine() { return SpacemitK3DMA::get(); }
 } // namespace llvm::offload::plugin::cpugroups

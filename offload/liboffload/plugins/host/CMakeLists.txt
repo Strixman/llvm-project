@@ -11,10 +11,12 @@ add_target_library(LLVMOffloadPlugin.host ${machine})
 # calls it on its creator's X100 CPU before it unlocks itself onto A100 CPUs,
 # so these files must contain no vector instruction.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64$")
-  set(cpu_group_platform src/CPUGroupPlatformSpacemitK3.cpp)
-  set_source_files_properties(src/CPUGroupPlatformSpacemitK3.cpp
+  set(cpu_group_platform src/CPUGroupPlatformSpacemitK3.cpp
+                         src/CPUGroupSpacemitK3DMA.cpp)
+  set_source_files_properties(${cpu_group_platform}
                               src/CPUGroupRoot.cpp
-    src/CPUGroupLocalMemory.cpp src/rtl.cpp
+                              src/CPUGroupLocalMemory.cpp
+                              src/rtl.cpp
                               PROPERTIES COMPILE_OPTIONS "-march=rv64gc")
 else()
   set(cpu_group_platform src/CPUGroupPlatformDefault.cpp)
