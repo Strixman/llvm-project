@@ -10,15 +10,29 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
+#include "Shared/CPUDomain.h"
 #include "Shared/Debug.h"
 #include "Utils/ELF.h"
 
+#if defined(OMPTARGET_HOST_CPU_GROUPS)
+#include "CPUGroupISA.h"
+#include "CPUGroupRoot.h"
+#include <pthread.h>
+#endif
+#include "CPUGroups.h"
 #include "llvm/ADT/ScopeExit.h"
 #if defined(_WIN32)
 #include "llvm/Support/DynamicLibrary.h"
@@ -30,17 +44,26 @@
 #include "PluginInterface.h"
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/BinaryFormat/ELF.h"
+#include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Frontend/OpenMP/OMPConstants.h"
 #include "llvm/Frontend/OpenMP/OMPDeviceConstants.h"
 #include "llvm/Frontend/OpenMP/OMPGridValues.h"
+#include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 
 // The number of devices in this plugin.
 #define NUM_DEVICES 4
 
 using namespace llvm::offload::debug;
+using llvm::offload::plugin::cpugroups::CPUGroup;
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+using llvm::offload::plugin::cpugroups::GroupRoot;
+#endif
 
 namespace llvm {
 namespace offload {
@@ -53,6 +76,37 @@ struct GenELF64PluginTy;
 
 using llvm::endianness;
 using namespace error;
+
+/// Class implementing the GenELF64 device images properties.
+struct GenELF64DeviceImageTy : public DeviceImageTy {
+  /// Create the GenELF64 image with the id and the target image pointer.
+  GenELF64DeviceImageTy(int32_t ImageId, GenericDeviceTy &Device,
+                        std::unique_ptr<MemoryBuffer> &&TgtImage)
+      : DeviceImageTy(ImageId, Device, std::move(TgtImage)) {}
+
+#ifdef _WIN32
+  sys::DynamicLibrary Library;
+  std::string Path;
+#else
+  /// Getter and setter for the handle of the loaded image.
+  void *getHandle() const { return Handle.get(); }
+  void setHandle(void *H) {
+    Handle.reset(H, [](void *P) {
+      if (dlclose(P))
+        REPORT() << "Failed to unload target image: " << dlerror();
+    });
+  }
+  std::shared_ptr<void> pin() const { return Handle; }
+
+private:
+  // An ordinary host kernel may still be executing when a worker calls
+  // exit(). Keep its code mapped without waiting for that worker.
+  std::shared_ptr<void> Handle;
+#endif
+
+public:
+  uint64_t Serial = 0;
+};
 
 /// Class implementing kernel functionalities for GenELF64.
 struct GenELF64KernelTy : public GenericKernelTy {
@@ -74,8 +128,13 @@ struct GenELF64KernelTy : public GenericKernelTy {
       return Plugin::error(ErrorCode::INVALID_BINARY,
                            "invalid function for kernel %s", getName());
 
-    // Save the function pointer.
+    // Save the function pointer, and the image a launch keeps loaded.
     Func = reinterpret_cast<KernelTy *>(Global.getPtr());
+    auto &Elf = static_cast<GenELF64DeviceImageTy &>(Image);
+    KernelImage = Elf.Serial;
+#ifndef _WIN32
+    HostImage = &Elf;
+#endif
 
     return Plugin::success();
   }
@@ -90,10 +149,7 @@ struct GenELF64KernelTy : public GenericKernelTy {
     if (LaunchArgs.Flags.Cooperative)
       return Plugin::error(ErrorCode::UNSUPPORTED,
                            "cooperative kernel launch not supported for host");
-    // TODO: The data will need to be copied locally if we ever support
-    //       asynchronous kernel launches in the host interface.
-    Func(LaunchArgs.Args);
-    return Plugin::success();
+    return launchOn(GenericDevice, LaunchArgs, AsyncInfoWrapper);
   }
 
   /// Return maximum block size for maximum occupancy
@@ -105,57 +161,90 @@ struct GenELF64KernelTy : public GenericKernelTy {
   }
 
 private:
+  /// Run the kernel on the launching thread, or on a CPU group's root.
+  Error launchOn(GenericDeviceTy &Device, KernelLaunchArgsTy &Args,
+                 AsyncInfoWrapperTy &Async) const;
+
   /// Host kernel arguments are defined as an array of pointers, one per
   /// argument, each pointing to that argument's storage.
   using KernelTy = void(void **);
   /// The kernel function to execute.
   KernelTy *Func;
-};
-
-/// Class implementing the GenELF64 device images properties.
-struct GenELF64DeviceImageTy : public DeviceImageTy {
-  /// Create the GenELF64 image with the id and the target image pointer.
-  GenELF64DeviceImageTy(int32_t ImageId, GenericDeviceTy &Device,
-                        std::unique_ptr<MemoryBuffer> &&TgtImage)
-      : DeviceImageTy(ImageId, Device, std::move(TgtImage)) {}
-
-#ifdef _WIN32
-  sys::DynamicLibrary Library;
-  std::string Path;
-#else
-  /// Getter and setter for the handle of the loaded image.
-  void *getHandle() const { return Handle.get(); }
-  void setHandle(void *H) {
-    Handle.reset(H, [](void *P) {
-      if (dlclose(P))
-        REPORT() << "Failed to unload target image: " << dlerror();
-    });
-  }
-
-private:
-  /// The handle of the loaded image, which is closed with the image.
-  std::shared_ptr<void> Handle;
+  /// The image that holds Func.
+  uint64_t KernelImage = 0;
+#ifndef _WIN32
+  GenELF64DeviceImageTy *HostImage = nullptr;
 #endif
+
+  Error launchHost(void **Args) const {
+#ifndef _WIN32
+    auto Pin = HostImage->pin();
+#endif
+    Func(Args);
+    return Plugin::success();
+  }
 };
 
 /// Class implementing the device functionalities for GenELF64.
 struct GenELF64DeviceTy : public GenericDeviceTy {
   /// Create the device with a specific id.
   GenELF64DeviceTy(GenericPluginTy &Plugin, int32_t DeviceId,
-                   int32_t NumDevices)
-      : GenericDeviceTy(Plugin, DeviceId, NumDevices, GenELF64GridValues) {}
+                   int32_t NumDevices, const CPUGroup *Group)
+      : GenericDeviceTy(Plugin, DeviceId, NumDevices, GenELF64GridValues),
+        Group(Group) {}
 
   ~GenELF64DeviceTy() {}
 
-  /// Initialize the device, which is a no-op
+  /// Initialize the device. A CPU-group device is found by its UID, which
+  /// names the group.
   Error initImpl(GenericPluginTy &Plugin,
                  GenericProfilerTy *ProfilerPtr) override {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Group) {
+      setDeviceUidFromVendorUid("cpugroup-" + Group->Name);
+      Root = std::make_unique<GroupRoot>(*Group, getDeviceUid(), rootOps());
+    }
+#endif
     return Plugin::success();
   }
+
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+  /// The root of this device's CPU group, or null for a stock host device.
+  GroupRoot *getRoot() const { return Root.get(); }
+
+  /// CPU-group devices run only ELF images, and only images their CPUs and
+  /// the CPUs that load them can run: a bitcode image would be compiled and
+  /// loaded without any check of the group's CPUs.
+  Error checkImageBeforeLoad(StringRef Image) override;
+#endif
 
   /// Unload the binary image.
   Error unloadBinaryImpl(DeviceImageTy *Image) override {
     auto Elf = static_cast<GenELF64DeviceImageTy *>(Image);
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    // A fork child that calls exit() runs the exit handlers it inherited.
+    // Leave the image mapped and report nothing: the exit handlers already
+    // destroyed what an error would reach.
+    if (GroupRoot::inForkChild() && GroupRoot::processExiting())
+      return Plugin::success();
+    if (GroupRoot::inForkChild())
+      return Plugin::error(
+          ErrorCode::UNSUPPORTED,
+          "CPU-group devices are not available in a child process before exec");
+    // Wait for launches still using the image, but never on a thread of a
+    // group: its own region may be one of them.
+    if (Root && !Root->unloadImage(Elf->Serial)) {
+      // exit() inside a group region: the region still holds the image and
+      // the process is ending. Leave the image mapped and report nothing; an
+      // error here would reach state the exit handlers already destroyed.
+      if (GroupRoot::processExiting())
+        return Plugin::success();
+      return Plugin::error(ErrorCode::BACKEND_FAILURE,
+                           "CPU group '%s': an image in use cannot be "
+                           "unloaded from a thread of a CPU group",
+                           Group->Name.c_str());
+    }
+#endif
 #ifdef _WIN32
     sys::DynamicLibrary::closeLibrary(Elf->Library);
     sys::fs::remove(Elf->Path);
@@ -164,8 +253,16 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     return Plugin::success();
   }
 
-  /// Deinitialize the device, which is a no-op
-  Error deinitImpl() override { return Plugin::success(); }
+  /// Deinitialize the device: stop its group's root, if any. From a thread
+  /// of a group the root is left running, never joined.
+  Error deinitImpl() override {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Root && !Root->stop())
+      (void)Root.release();
+    Root.reset();
+#endif
+    return Plugin::success();
+  }
 
   /// See GenericDeviceTy::getComputeUnitKind().
   std::string getComputeUnitKind() const override { return "generic-64bit"; }
@@ -230,15 +327,25 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     RemoveFile.release();
 #else
     // Load the temporary file as a dynamic library, with the flags
-    // llvm::sys::DynamicLibrary uses. That class would also close it when its
-    // static data is destroyed, which can be before the image is unloaded.
-    void *Handle = dlopen(TmpFileName.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+    // llvm::sys::DynamicLibrary uses.
+    void *Handle = dlopen(TmpFileName.c_str(),
+                          RTLD_LAZY | (Group ? RTLD_LOCAL : RTLD_GLOBAL));
     if (!Handle) {
       const char *Msg = dlerror();
       return Plugin::error(ErrorCode::INVALID_BINARY,
                            "failed to load target image: %s",
                            Msg ? Msg : "unknown error");
     }
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Root) {
+      Image->Serial = Root->registerImage();
+      if (!Image->Serial) {
+        dlclose(Handle);
+        return Plugin::error(ErrorCode::BACKEND_FAILURE,
+                             "cannot register CPU group image");
+      }
+    }
+#endif
     Image->setHandle(Handle);
 #endif
     FreeImage.release();
@@ -246,9 +353,14 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     return Image;
   }
 
-  /// Allocate memory. Use std::malloc in all cases.
+  /// Allocate memory that std::free can release.
   Expected<void *> allocate(size_t Size, ol_alloc_type_t Kind,
                             size_t /* Alignment */) override {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Group && GroupRoot::inForkChild())
+      return Plugin::error(ErrorCode::UNSUPPORTED,
+                           "CPU-group devices are unavailable before exec");
+#endif
     if (Size == 0)
       return nullptr;
 
@@ -257,6 +369,15 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     case OL_ALLOC_TYPE_DEVICE:
     case OL_ALLOC_TYPE_HOST:
     case OL_ALLOC_TYPE_MANAGED:
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+      // Cores with vectors of 1024 bits can need twice as long for addresses
+      // that are not aligned to them.
+      if (Group) {
+        if (posix_memalign(&MemAlloc, /*Alignment=*/128, Size))
+          MemAlloc = nullptr;
+        break;
+      }
+#endif
       MemAlloc = std::malloc(Size);
       break;
     default:
@@ -287,11 +408,45 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     return false;
   }
 
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+  Error submit(AsyncInfoWrapperTy &Async, unique_function<void()> Work,
+               uint64_t Image = 0, bool MayInline = false) {
+    auto *Info = static_cast<__tgt_async_info *>(Async);
+    std::lock_guard<std::mutex> Guard(Info->Mutex);
+    auto *Q = Async.getQueueAs<GroupRoot::Stream *>();
+    assert(Q && "missing group stream");
+    // Serialize the idle check and the copy with other submissions to this
+    // stream. Otherwise a later kernel could run before the copy finishes.
+    if (MayInline && Root->complete(Q->Last.load(std::memory_order_acquire))) {
+      Work();
+      return Plugin::success();
+    }
+    auto Msg = Root->enqueue(*Q, std::move(Work), Image);
+    if (!Msg.empty())
+      return Plugin::error(ErrorCode::BACKEND_FAILURE, "%s", Msg.c_str());
+    return Plugin::success();
+  }
+#endif
+
   /// Submit data to the device (host to device transfer).
   Error dataSubmitImpl(void *TgtPtr, const void *HstPtr, int64_t Size,
                        AsyncInfoWrapperTy &AsyncInfoWrapper,
                        GenericProfilerTy *ProfilerPtr) override {
-    std::memcpy(TgtPtr, HstPtr, Size);
+    return copy(TgtPtr, HstPtr, Size, AsyncInfoWrapper);
+  }
+
+  Error copy(void *Dst, const void *Src, int64_t Size,
+             AsyncInfoWrapperTy &Async) {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    // A small transfer costs less than a hand-off, so do it here unless it has
+    // to follow work of this queue. For larger ones the group's own CPUs then
+    // are the first to touch new pages.
+    if (Root && Async.hasQueue())
+      return submit(
+          Async, [=] { std::memcpy(Dst, Src, Size); }, /*Image=*/0,
+          /*MayInline=*/Size < 4096);
+#endif
+    std::memcpy(Dst, Src, Size);
     return Plugin::success();
   }
 
@@ -299,14 +454,12 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
   Error dataRetrieveImpl(void *HstPtr, const void *TgtPtr, int64_t Size,
                          AsyncInfoWrapperTy &AsyncInfoWrapper,
                          GenericProfilerTy *ProfilerPtr) override {
-    std::memcpy(HstPtr, TgtPtr, Size);
-    return Plugin::success();
+    return copy(HstPtr, TgtPtr, Size, AsyncInfoWrapper);
   }
 
   Error dataMemcpyImpl(void *DstPtr, const void *SrcPtr, int64_t Size,
                        AsyncInfoWrapperTy &AsyncInfoWrapper) override {
-    std::memcpy(DstPtr, SrcPtr, Size);
-    return Plugin::success();
+    return copy(DstPtr, SrcPtr, Size, AsyncInfoWrapper);
   }
 
   /// Exchange data between two devices within the plugin. This function is not
@@ -315,88 +468,174 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
                          void *DstPtr, int64_t Size,
                          AsyncInfoWrapperTy &AsyncInfoWrapper,
                          GenericProfilerTy *ProfilerPtr) override {
-    std::memcpy(DstPtr, SrcPtr, Size);
-    return Plugin::success();
+    return copy(DstPtr, SrcPtr, Size, AsyncInfoWrapper);
   }
 
   Error dataFillImpl(void *TgtPtr, const void *PatternPtr, int64_t PatternSize,
                      int64_t Size,
                      AsyncInfoWrapperTy &AsyncInfoWrapper) override {
-    if (PatternSize == 1) {
-      std::memset(TgtPtr, *static_cast<const char *>(PatternPtr), Size);
-    } else {
-      for (unsigned int Step = 0; Step < Size; Step += PatternSize) {
-        auto *Dst = static_cast<char *>(TgtPtr) + Step;
-        std::memcpy(Dst, PatternPtr, PatternSize);
+    auto Fill = [=](const char *Pattern) {
+      if (PatternSize == 1)
+        std::memset(TgtPtr, *Pattern, Size);
+      else
+        for (int64_t Step = 0; Step < Size; Step += PatternSize)
+          std::memcpy(static_cast<char *>(TgtPtr) + Step, Pattern, PatternSize);
+    };
+    auto *Bytes = static_cast<const char *>(PatternPtr);
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Root && AsyncInfoWrapper.hasQueue())
+      return submit(AsyncInfoWrapper,
+                    [Fill, Pattern = std::string(Bytes, PatternSize)] {
+                      Fill(Pattern.data());
+                    });
+#endif
+    Fill(Bytes);
+    return Plugin::success();
+  }
+
+  Error synchronizeImpl(__tgt_async_info &Info, bool Release) override {
+    return finish(Info, Release, nullptr);
+  }
+
+  Error queryAsyncImpl(__tgt_async_info &Info, bool Release,
+                       bool *Completed) override {
+    bool Done = false;
+    auto Err = finish(Info, Release, &Done);
+    if (Completed)
+      *Completed = Done;
+    return Err;
+  }
+
+  Error finish(__tgt_async_info &Info, bool Release, bool *Poll) {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Root && Info.Queue) {
+      auto *Q = static_cast<GroupRoot::Stream *>(Info.Queue);
+      uint64_t Last = Q->Last.load(std::memory_order_acquire);
+      if (Poll && !Root->complete(Last))
+        return Plugin::success();
+      Root->wait(Last);
+      int Rc = Q->Error.load(std::memory_order_relaxed);
+      if (Release) {
+        delete Q;
+        Info.Queue = nullptr;
       }
+      if (Rc)
+        return Plugin::error(ErrorCode::BACKEND_FAILURE,
+                             "libomp could not run the region (%d)", Rc);
     }
-
-    return Plugin::success();
-  }
-
-  /// All functions are already synchronous. No need to do anything on this
-  /// synchronization function.
-  Error synchronizeImpl(__tgt_async_info &AsyncInfo,
-                        bool ReleaseQueue) override {
-    return Plugin::success();
-  }
-
-  /// All functions are already synchronous. No need to do anything on this
-  /// query function.
-  Error queryAsyncImpl(__tgt_async_info &AsyncInfo, bool ReleaseQueue,
-                       bool *IsQueueWorkCompleted) override {
-    if (IsQueueWorkCompleted)
-      *IsQueueWorkCompleted = true;
+#endif
+    if (Poll)
+      *Poll = true;
     return Plugin::success();
   }
 
   Error enqueueHostCallImpl(void (*Callback)(void *), void *UserData,
                             AsyncInfoWrapperTy &AsyncInfo) override {
+    // A host callback must retain the caller's host context.
+    if (AsyncInfo.hasQueue())
+      if (auto Err = synchronize(AsyncInfo, false))
+        return Err;
     Callback(UserData);
     return Plugin::success();
-  };
+  }
 
-  /// This plugin does not support the event API. Do nothing without failing.
-  Error createEventImpl(void **EventPtrStorage, bool EnableProfiling) override {
-    *EventPtrStorage = nullptr;
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+  struct GroupEvent {
+    GroupRoot *Owner;
+    uint64_t Sequence = 0;
+  };
+#endif
+
+  Error createEventImpl(void **Event, bool EnableProfiling) override {
+    *Event = nullptr;
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Root)
+      *Event = new GroupEvent{Root.get()};
+#endif
     return Plugin::success();
   }
-  Error destroyEventImpl(void *EventPtr, bool EnableProfiling) override {
+  Error destroyEventImpl(void *Event, bool EnableProfiling) override {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    delete static_cast<GroupEvent *>(Event);
+#endif
     return Plugin::success();
   }
-  Error recordEventImpl(void *EventPtr, AsyncInfoWrapperTy &AsyncInfoWrapper,
+  Error recordEventImpl(void *Event, AsyncInfoWrapperTy &Async,
                         bool EnableProfiling) override {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Event && Async.hasQueue())
+      static_cast<GroupEvent *>(Event)->Sequence =
+          Async.getQueueAs<GroupRoot::Stream *>()->Last.load();
+#endif
     return Plugin::success();
   }
-  Error waitEventImpl(void *EventPtr,
-                      AsyncInfoWrapperTy &AsyncInfoWrapper) override {
+  Error waitEventImpl(void *Event, AsyncInfoWrapperTy &Async) override {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Event) {
+      auto &E = *static_cast<GroupEvent *>(Event);
+      if (E.Owner != Root.get() || !Async.hasQueue())
+        return syncEventImpl(Event);
+      // Within a group the FIFO already orders future submissions. Include
+      // the recorded operation even if the caller only queries this queue.
+      auto *Info = static_cast<__tgt_async_info *>(Async);
+      std::lock_guard<std::mutex> Guard(Info->Mutex);
+      auto &Last = Async.getQueueAs<GroupRoot::Stream *>()->Last;
+      Last.store(std::max(Last.load(), E.Sequence));
+    }
+#endif
     return Plugin::success();
   }
-  /// All operations are synchronous, so there is never pending work.
-  Expected<bool> hasPendingWorkImpl(AsyncInfoWrapperTy &AsyncInfo) override {
+  Expected<bool> hasPendingWorkImpl(AsyncInfoWrapperTy &Async) override {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Root && Async.hasQueue())
+      return !Root->complete(Async.getQueueAs<GroupRoot::Stream *>()->Last);
+#endif
     return false;
   }
   Expected<bool> isEventCompleteImpl(void *Event,
-                                     AsyncInfoWrapperTy &AsyncInfo) override {
+                                     AsyncInfoWrapperTy &Async) override {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Event) {
+      auto &E = *static_cast<GroupEvent *>(Event);
+      return E.Owner->complete(E.Sequence);
+    }
+#endif
     return true;
   }
-  Error syncEventImpl(void *EventPtr) override { return Plugin::success(); }
+  Error syncEventImpl(void *Event) override {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (Event) {
+      auto &E = *static_cast<GroupEvent *>(Event);
+      E.Owner->wait(E.Sequence);
+    }
+#endif
+    return Plugin::success();
+  }
   Expected<float> getEventElapsedTimeImpl(void *StartEventPtr,
                                           void *EndEventPtr) override {
     return 0.0f;
   }
 
   /// Print information about the device.
+  Expected<bool> isAccessiblePtrImpl(const void *, size_t) override {
+    // All group CPUs share the process address space. Explicit mappings
+    // retain normal copy semantics unless the program requests USM.
+    return Group != nullptr;
+  }
+
   Expected<InfoTreeNode> obtainInfoImpl() override {
     constexpr auto uint32_max = std::numeric_limits<uint32_t>::max();
     InfoTreeNode Info;
     Info.add("Device Type", "Generic-elf-64bit");
-    Info.add("Product Name", "Host", "", DeviceInfo::PRODUCT_NAME);
+    Info.add("Product Name", Group ? Group->Name : "Host", "",
+             DeviceInfo::PRODUCT_NAME);
     Info.add("Vendor", "Unknown", "", DeviceInfo::VENDOR);
     Info.add("Vendor ID", 1, "", DeviceInfo::VENDOR_ID);
-    Info.add("Device Name", "Host Offload Device", "", DeviceInfo::NAME);
+    Info.add("Device Name", Group ? Group->Name : "Host Offload Device", "",
+             DeviceInfo::NAME);
     Info.add("Driver Version", "Unknown", "", DeviceInfo::DRIVER_VERSION);
-    Info.add("Number of total EUs", 1, "", DeviceInfo::NUM_COMPUTE_UNITS);
+    Info.add("Number of total EUs", Group ? Group->CPUs.size() : 1, "",
+             DeviceInfo::NUM_COMPUTE_UNITS);
     Info.add("Max memory clock frequency (MHz)",
              std::numeric_limits<uintptr_t>::digits, "",
              DeviceInfo::MEMORY_CLOCK_RATE);
@@ -465,6 +704,14 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
   }
 
 private:
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+  cpugroups::RootOps rootOps() const;
+  std::unique_ptr<GroupRoot> Root;
+#endif
+
+  /// The CPU group this device runs on, or null for a stock host device.
+  [[maybe_unused]] const CPUGroup *Group;
+
   /// Grid values for Generic ELF64 plugins.
   static constexpr llvm::omp::GV GenELF64GridValues = {
       1, // GV_Slot_Size
@@ -507,7 +754,12 @@ public:
 struct GenELF64PluginContextTy final : public PluginContextTy {
   using PluginContextTy::PluginContextTy;
 
-  Error initAsyncInfoImpl(GenericDeviceTy &, AsyncInfoWrapperTy &) override {
+  Error initAsyncInfoImpl(GenericDeviceTy &Device,
+                          AsyncInfoWrapperTy &Async) override {
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+    if (static_cast<GenELF64DeviceTy &>(Device).getRoot())
+      static_cast<__tgt_async_info *>(Async)->Queue = new GroupRoot::Stream;
+#endif
     return Plugin::success();
   }
 };
@@ -525,19 +777,84 @@ struct GenELF64PluginTy final : public GenericPluginTy {
   ~GenELF64PluginTy() = default;
   /// Initialize the plugin and return the number of devices.
   Expected<int32_t> initImpl() override {
-    ODBG(OLDT_Init) << "GenELF64 plugin detected " << ODBG_IF_LEVEL(2)
-                    << NUM_DEVICES << " " << ODBG_RESET_LEVEL() << "devices";
+    const char *Groups = std::getenv(cpugroups::GroupsEnvVar);
+    if (!Groups || !*Groups) {
+      ODBG(OLDT_Init) << "GenELF64 plugin detected " << ODBG_IF_LEVEL(2)
+                      << NUM_DEVICES << " " << ODBG_RESET_LEVEL() << "devices";
+      return NUM_DEVICES;
+    }
 
-    return NUM_DEVICES;
+    // A refused variable gives no device, never the stock devices: a program
+    // that asked for groups must not run on CPUs it did not name.
+    GroupsRequested = true;
+    if (auto Err = initGroups(Groups)) {
+      REPORT() << toString(std::move(Err));
+      CPUGroups.clear();
+      return 0;
+    }
+    return CPUGroups.size();
   }
 
   /// Deinitialize the plugin.
   Error deinitImpl() override { return Plugin::success(); }
 
-  /// Creates a generic ELF device.
+  /// Creates a generic ELF device; device I runs CPU group I if groups are
+  /// set.
   GenericDeviceTy *createDevice(GenericPluginTy &Plugin, int32_t DeviceId,
                                 int32_t NumDevices) override {
-    return new GenELF64DeviceTy(Plugin, DeviceId, NumDevices);
+    const CPUGroup *Group =
+        GroupsRequested ? &CPUGroups[static_cast<size_t>(DeviceId)] : nullptr;
+    return new GenELF64DeviceTy(Plugin, DeviceId, NumDevices, Group);
+  }
+
+  /// The reason a group device must not load an ELF image, or an empty
+  /// string if it may. Every check runs before anything of the image is
+  /// loaded, so none of its constructors or resolvers runs on a refusal.
+  std::string groupImageRefusal(uint32_t DeviceId, StringRef Image) const {
+#if defined(__riscv) && defined(OMPTARGET_HOST_CPU_GROUPS)
+    const CPUGroup &Group = CPUGroups[DeviceId];
+    auto NeedsOrErr = cpugroups::riscvImageNeeds(Image, HostFloatABI);
+    if (!NeedsOrErr)
+      return "CPU group '" + Group.Name +
+             "' refuses an image: " + toString(NeedsOrErr.takeError());
+    std::string Msg = cpugroups::riscvGroupCoversHost(
+        Group.Name, GroupISA[DeviceId], HostISA);
+    if (Msg.empty())
+      Msg = cpugroups::riscvAdmit(*NeedsOrErr, Group.Name, GroupISA[DeviceId],
+                                  HostISA);
+    return Msg;
+#else
+    // On x86-64 and AArch64 Linux guarantees one feature set for all CPUs,
+    // so a group adds no difference and the stock check applies.
+    (void)DeviceId;
+    (void)Image;
+    return "";
+#endif
+  }
+
+  /// Images for groups are checked against the group's CPUs before load.
+  Expected<bool> isELFCompatible(uint32_t DeviceId,
+                                 StringRef Image) const override {
+#if _WIN32
+    return false;
+#else
+    if (!GroupsRequested)
+      return true;
+    std::string Msg = groupImageRefusal(DeviceId, Image);
+    if (Msg.empty())
+      return true;
+    REPORT() << Msg;
+    return false;
+#endif // _WIN32
+  }
+
+  /// CPU-group devices accept only ELF images (see checkImageBeforeLoad).
+  Expected<bool> isBitcodeCompatible(uint32_t DeviceId) const override {
+    if (!GroupsRequested)
+      return true;
+    REPORT() << "CPU group '" << CPUGroups[DeviceId].Name
+             << "' accepts only ELF images; a bitcode image is refused";
+    return false;
   }
 
   Expected<std::unique_ptr<PluginContextTy>>
@@ -558,16 +875,6 @@ struct GenELF64PluginTy final : public GenericPluginTy {
   /// This plugin does not support exchanging data between two devices.
   bool isDataExchangable(int32_t SrcDeviceId, int32_t DstDeviceId) override {
     return true;
-  }
-
-  /// All images (ELF-compatible) should be compatible with this plugin.
-  Expected<bool> isELFCompatible(uint32_t, StringRef) const override {
-#if _WIN32
-    // Windows does not support ELF binaries, so return false for all images.
-    return false;
-#else
-    return true;
-#endif // _WIN32
   }
 
   Triple::ArchType getTripleArch() const override {
@@ -595,7 +902,287 @@ struct GenELF64PluginTy final : public GenericPluginTy {
   }
 
   const char *getName() const override { return GETNAME(TARGET_NAME); }
+
+private:
+  /// Validate LIBOMPTARGET_HOST_CPU_GROUPS and fill CPUGroups.
+  Error initGroups(StringRef Value) {
+#ifndef OMPTARGET_HOST_CPU_GROUPS
+    return Plugin::error(ErrorCode::UNSUPPORTED,
+                         "%s: CPU groups unavailable in this build",
+                         cpugroups::GroupsEnvVar);
+#else
+    const kmp_cpu_domain_interface_t *Table = getCPUDomainInterface();
+    if (!Table || !usesOneSharedRuntime(*Table))
+      return Plugin::error(ErrorCode::UNSUPPORTED,
+                           "%s needs the shared libomp this program uses, "
+                           "with CPU-domain support",
+                           cpugroups::GroupsEnvVar);
+    // Initialize libomp on this host thread. Hidden helper threads are left
+    // to libomp: only host threads ever start them.
+    if (int Rc = Table->prepare())
+      return Plugin::error(ErrorCode::BACKEND_FAILURE,
+                           "%s: libomp refused to prepare CPU domains (%d)",
+                           cpugroups::GroupsEnvVar, Rc);
+    auto Possible =
+        cpugroups::readSysCPUList("/sys/devices/system/cpu/possible");
+    if (!Possible)
+      return Possible.takeError();
+    auto Online = cpugroups::readSysCPUList("/sys/devices/system/cpu/online");
+    if (!Online)
+      return Online.takeError();
+    // Authorization is per CPU: libomp's start-up set, which does not depend
+    // on how this thread is bound.
+    auto Allowed = [Table](int CPU) { return Table->cpu_allowed(CPU) == 1; };
+    cpugroups::CPUFacts Facts{std::move(*Possible), std::move(*Online),
+                              Allowed};
+    auto GroupsOrErr = cpugroups::parseGroups(Value, Facts);
+    if (!GroupsOrErr)
+      return GroupsOrErr.takeError();
+#if defined(__riscv)
+    // RISC-V CPUs of one machine can differ in extensions and vector length,
+    // so images are checked against what the kernel reports for each group
+    // and for the CPUs that load them (the start-up set).
+    std::vector<int> Startup;
+    for (int CPU : Facts.Possible)
+      if (Allowed(CPU))
+        Startup.push_back(CPU);
+    auto HostOrErr = cpugroups::riscvProbe(Startup);
+    if (!HostOrErr)
+      return HostOrErr.takeError();
+    HostISA = *HostOrErr;
+    if (HostISA.ImaExt0 & (1ULL << 2)) {
+      auto VLenOrErr = cpugroups::riscvMinVLen(Startup);
+      if (!VLenOrErr)
+        return VLenOrErr.takeError();
+      HostISA.VLen = *VLenOrErr;
+    }
+    for (const CPUGroup &Group : *GroupsOrErr) {
+      auto ISAOrErr = cpugroups::riscvProbe(Group.CPUs);
+      if (!ISAOrErr)
+        return ISAOrErr.takeError();
+      if (ISAOrErr->ImaExt0 & (1ULL << 2)) {
+        auto VLenOrErr = cpugroups::riscvMinVLen(Group.CPUs);
+        if (!VLenOrErr)
+          return VLenOrErr.takeError();
+        ISAOrErr->VLen = *VLenOrErr;
+      }
+      GroupISA.push_back(*ISAOrErr);
+    }
+#endif
+    CPUGroups = std::move(*GroupsOrErr);
+#if defined(__riscv) && defined(OMPTARGET_HOST_CPU_GROUPS)
+    ODBG(OLDT_Init)
+        << "RISC-V machine-wide properties accepted without hwprobe: "
+        << llvm::join(cpugroups::MachineWideProperties, ", ");
+#endif
+    for (size_t I = 0; I < CPUGroups.size(); ++I) {
+      const CPUGroup &G = CPUGroups[I];
+      std::string CPUs;
+      for (int CPU : G.CPUs)
+        (CPUs.empty() ? CPUs : CPUs += ",") += std::to_string(CPU);
+      ODBG(OLDT_Init) << "CPU group '" << G.Name << "': plugin device " << I
+                      << ", CPUs " << CPUs;
+#if defined(__riscv) && defined(OMPTARGET_HOST_CPU_GROUPS)
+      ODBG(OLDT_Init) << "CPU group '" << G.Name << "': IMA_EXT_0 "
+                      << llvm::format_hex(GroupISA[I].ImaExt0, 18) << ", VLEN "
+                      << (GroupISA[I].VLen ? std::to_string(*GroupISA[I].VLen)
+                                           : std::string("unknown"))
+                      << "; start-up CPUs IMA_EXT_0 "
+                      << llvm::format_hex(HostISA.ImaExt0, 18) << ", VLEN "
+                      << (HostISA.VLen ? std::to_string(*HostISA.VLen)
+                                       : std::string("unknown"));
+#endif
+    }
+    // After fork() group devices refuse in the child until it calls exec;
+    // the handler only sets a flag, so it touches no lock.
+    static const int AtFork =
+        pthread_atfork(nullptr, nullptr, [] { GroupRoot::enterForkChild(); });
+    if (AtFork)
+      return Plugin::error(ErrorCode::BACKEND_FAILURE, "pthread_atfork: %s",
+                           strerror(AtFork));
+    return Plugin::success();
+#endif
+  }
+
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+  /// Groups need the libomp that compiled code calls to be the one that holds
+  /// the domain table, in one shared object that is not the program: a second
+  /// copy of the runtime would run the regions outside the domains.
+  static bool usesOneSharedRuntime(const kmp_cpu_domain_interface_t &Table) {
+    auto MapOf = [](const void *Addr) -> const void * {
+      // Only the identity of each link map is compared, so <link.h> (whose
+      // ELF macros clash with LLVM's) is not needed.
+      Dl_info Info;
+      void *Map = nullptr;
+      if (!Addr || !dladdr1(Addr, &Info, &Map, RTLD_DL_LINKMAP))
+        return nullptr;
+      return Map;
+    };
+    const void *Runtime = MapOf(&Table);
+    if (!Runtime || MapOf(Table.fork_call) != Runtime)
+      return false;
+    for (const char *Name :
+         {"__kmpc_fork_call", "__kmpc_global_thread_num", "__kmpc_barrier",
+          "__kmpc_for_static_init_4", "__kmpc_omp_task_alloc",
+          "omp_get_thread_num", "omp_get_num_threads"})
+      if (MapOf(dlsym(RTLD_DEFAULT, Name)) != Runtime)
+        return false;
+    void *Program = dlopen(nullptr, RTLD_NOW);
+    void *ProgramMap = nullptr;
+    // A private static libomp can hide its fork routine from the dynamic
+    // loader. Its weak device inquiry shims may still be exported to
+    // resolve references from libomptarget, even after stripping.
+    const void *Lookup = MapOf(dlsym(RTLD_DEFAULT, "omp_get_device_from_uid"));
+    bool Valid = Program && Lookup &&
+                 dlinfo(Program, RTLD_DI_LINKMAP, &ProgramMap) == 0 &&
+                 ProgramMap != Runtime && ProgramMap != Lookup;
+    if (Program)
+      dlclose(Program);
+    return Valid;
+  }
+
+#endif
+
+  /// Whether LIBOMPTARGET_HOST_CPU_GROUPS was set; if so every device of
+  /// this plugin is a CPU group, and CPUGroups[I] belongs to device I.
+  bool GroupsRequested = false;
+  std::vector<CPUGroup> CPUGroups;
+#if defined(__riscv) && defined(OMPTARGET_HOST_CPU_GROUPS)
+  /// What the start-up CPUs, and each group's CPUs, have in common.
+  cpugroups::RISCVCPUSetISA HostISA;
+  std::vector<cpugroups::RISCVCPUSetISA> GroupISA;
+  /// This process's float ABI, which every image must share.
+  static constexpr unsigned HostFloatABI =
+#if defined(__riscv_float_abi_double)
+      ELF::EF_RISCV_FLOAT_ABI_DOUBLE;
+#elif defined(__riscv_float_abi_single)
+      ELF::EF_RISCV_FLOAT_ABI_SINGLE;
+#else
+      ELF::EF_RISCV_FLOAT_ABI_SOFT;
+#endif
+#endif
 };
+
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+cpugroups::RootOps GenELF64DeviceTy::rootOps() const {
+  const kmp_cpu_domain_interface_t &T = *getCPUDomainInterface();
+  cpugroups::RootOps Ops;
+  Ops.Prepare = [&T] { return T.prepare(); };
+  Ops.Enter = T.enter;
+  Ops.Run = [&T](void (*Fn)(void *), void *Arg) { return T.run(Fn, Arg); };
+  Ops.ThreadDeviceNum = [&T] { return T.thread_device_num(); };
+  Ops.WaitTimeUs = [&T] { return T.wait_time_us(); };
+  Ops.StackSize = [&T] { return T.stack_size(); };
+  // libomptarget owns device numbers. The plugin is also linked into
+  // libraries without these entry points, so they are found at run time;
+  // group init already checked that the lookup resolves.
+  using FromUidTy = int (*)(const char *);
+  using ToUidTy = const char *(*)(int);
+  using CountTy = int (*)();
+  if (auto F = reinterpret_cast<FromUidTy>(
+          dlsym(RTLD_DEFAULT, "omp_get_device_from_uid")))
+    Ops.DeviceFromUid = F;
+  if (auto F = reinterpret_cast<ToUidTy>(
+          dlsym(RTLD_DEFAULT, "omp_get_uid_from_device")))
+    Ops.UidFromDevice = F;
+  if (auto F =
+          reinterpret_cast<CountTy>(dlsym(RTLD_DEFAULT, "omp_get_num_devices")))
+    Ops.NumDevices = F;
+  if (auto F = reinterpret_cast<CountTy>(
+          dlsym(RTLD_DEFAULT, "omp_get_initial_device")))
+    Ops.InitialDevice = F;
+  Ops.Debug = [](const std::string &Msg) { ODBG(OLDT_Init) << Msg; };
+  return Ops;
+}
+
+Error GenELF64KernelTy::launchOn(GenericDeviceTy &GenericDevice,
+                                 KernelLaunchArgsTy &Launch,
+                                 AsyncInfoWrapperTy &Async) const {
+  void **Args = Launch.Args;
+  // In a fork child even the lease lock may be held by a thread that does not
+  // exist there.
+  if (GroupRoot::inForkChild())
+    return Plugin::error(ErrorCode::UNSUPPORTED,
+                         "CPU-group devices are not available in a child "
+                         "process before exec");
+  GroupRoot *Root = static_cast<GenELF64DeviceTy &>(GenericDevice).getRoot();
+  if (!Root)
+    return launchHost(Args);
+  bool CanCopy = !Launch.NumArgs || Launch.ArgSizes;
+  for (unsigned I = 0; CanCopy && I < Launch.NumArgs; ++I)
+    CanCopy = Launch.ArgSizes[I] == sizeof(void *);
+  if (Async.hasQueue() && CanCopy) {
+    // The OpenMP host launch ABI supplies one pointer-sized slot per value.
+    // Copy the values: the caller's array is gone once this returns. Up to two
+    // fit into the job itself.
+    auto &Device = static_cast<GenELF64DeviceTy &>(GenericDevice);
+    const size_t N = Launch.NumArgs;
+    if (N <= 2) {
+      std::array<void *, 2> Values = {};
+      for (uint32_t I = 0; I < N; ++I)
+        std::memcpy(&Values[I], Args[I], sizeof(void *));
+      return Device.submit(
+          Async,
+          [Kernel = Func, Values]() mutable {
+            void *Slots[] = {&Values[0], &Values[1]};
+            Kernel(Slots);
+          },
+          KernelImage);
+    }
+    // One allocation for the array of argument addresses and the values.
+    auto Slots = std::make_unique<void *[]>(2 * N);
+    for (uint32_t I = 0; I < N; ++I) {
+      Slots[I] = &Slots[N + I];
+      std::memcpy(Slots[I], Args[I], sizeof(void *));
+    }
+    return Device.submit(
+        Async,
+        [Kernel = Func, Slots = std::move(Slots)] { Kernel(Slots.get()); },
+        KernelImage);
+  }
+  // Other liboffload clients may pass arbitrary argument storage.
+  // Complete earlier copies and consume those arguments before returning.
+  if (Async.hasQueue())
+    if (auto Err = GenericDevice.synchronize(Async, false))
+      return Err;
+  std::string Msg = Root->launch(Func, Args, KernelImage);
+  if (!Msg.empty())
+    return Plugin::error(ErrorCode::BACKEND_FAILURE, "%s", Msg.c_str());
+  return Plugin::success();
+}
+
+Error GenELF64DeviceTy::checkImageBeforeLoad(StringRef Image) {
+  if (GroupRoot::inForkChild())
+    return Plugin::error(
+        ErrorCode::UNSUPPORTED,
+        "CPU-group devices are not available in a child process before exec");
+  if (!Group)
+    return Plugin::success();
+  switch (identify_magic(Image)) {
+  case file_magic::elf:
+  case file_magic::elf_relocatable:
+  case file_magic::elf_executable:
+  case file_magic::elf_shared_object:
+    break;
+  default:
+    return Plugin::error(ErrorCode::INVALID_BINARY,
+                         "CPU group '%s' accepts only ELF images",
+                         Group->Name.c_str());
+  }
+  std::string Msg =
+      static_cast<const GenELF64PluginTy &>(Plugin).groupImageRefusal(
+          getDeviceId(), Image);
+  if (!Msg.empty())
+    return Plugin::error(ErrorCode::INVALID_BINARY, "%s", Msg.c_str());
+  return Plugin::success();
+}
+
+#else
+Error GenELF64KernelTy::launchOn(GenericDeviceTy &, KernelLaunchArgsTy &Args,
+                                 AsyncInfoWrapperTy &) const {
+  return launchHost(Args.Args);
+}
+#endif
 
 template <typename... ArgsTy>
 [[maybe_unused]] static Error Plugin::check(int32_t Code, const char *ErrMsg,

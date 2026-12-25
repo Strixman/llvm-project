@@ -7,6 +7,13 @@ endif()
 add_target_library(LLVMOffloadPlugin.host ${machine})
 
 target_sources(LLVMOffloadPlugin.host PRIVATE src/rtl.cpp)
+if(OMPTARGET_HOST_CPU_GROUPS)
+  target_compile_definitions(LLVMOffloadPlugin.host PRIVATE OMPTARGET_HOST_CPU_GROUPS)
+  target_sources(LLVMOffloadPlugin.host PRIVATE
+    src/CPUGroups.cpp
+    src/CPUGroupISA.cpp
+    src/CPUGroupRoot.cpp)
+endif()
 
 target_include_directories(LLVMOffloadPlugin.host PRIVATE
                            ${LIBOMPTARGET_INCLUDE_DIR})
