@@ -3051,6 +3051,7 @@ static bool __kmp_affinity_create_x2apicid_map(kmp_i18n_id_t *const msg_id) {
       }
       __kmp_topology->insert_layer(cache_type, ids);
     }
+    __kmp_free(ids);
   }
 
   if (!__kmp_topology->check_ids()) {
