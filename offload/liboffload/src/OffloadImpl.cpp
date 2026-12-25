@@ -105,7 +105,10 @@ llvm::Error ol_platform_impl_t::init() {
 
     // Vendor runtimes register their exit-time teardown when initialized. Exit
     // handlers run in reverse order, so ours runs while they are still alive.
-    std::atexit(llvm::offload::shutDownAtExit);
+    // The host has no vendor runtime. Its handler is registered in olInit,
+    // before user handlers that may wait for host operations.
+    if (BackendType != OL_PLATFORM_BACKEND_HOST)
+      std::atexit(llvm::offload::shutDownAtExit);
   });
   if (InitError)
     return llvm::make_error<error::OffloadError>(InitError->first,
@@ -433,6 +436,11 @@ Error olInit_impl(const ol_init_args_t *InitArgs) {
       return createOffloadError(ErrorCode::INVALID_NULL_POINTER,
                                 "NumPlatforms > 0 but Platforms is null");
   }
+
+  // Standalone host clients also need exit callbacks. Register once, before
+  // lazy device discovery, so a first launch from a helper cannot move
+  // teardown ahead of an application handler that completes its work.
+  [[maybe_unused]] static const int AtExit = std::atexit(shutDownAtExit);
 
   // Use a temporary to ensure that entry points querying OffloadContextVal do
   // not get a partially initialized context

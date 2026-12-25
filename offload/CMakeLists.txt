@@ -165,6 +165,26 @@ endif()
 list(APPEND LIBOMPTARGET_PLUGINS_TO_BUILD "host")
 list(REMOVE_DUPLICATES LIBOMPTARGET_PLUGINS_TO_BUILD)
 
+# The ordinary host plugin also builds without the Linux affinity and
+# dynamic loader facilities required to identify a shared libomp.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_LIBRARIES ${CMAKE_DL_LIBS})
+  check_cxx_source_compiles([=[
+    #include <dlfcn.h>
+    #include <pthread.h>
+    int main() {
+      Dl_info Info;
+      void *Map;
+      return dladdr1(&Info, &Info, &Map, RTLD_DL_LINKMAP) ||
+             dlinfo(&Info, RTLD_DI_LINKMAP, &Map);
+    }
+  ]=] OMPTARGET_HOST_CPU_GROUPS)
+  cmake_pop_check_state()
+endif()
+
 if(NOT (CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64)|(ppc64le)|(aarch64)|(riscv64)$"
         AND CMAKE_SYSTEM_NAME MATCHES "Linux"))
   if("amdgpu" IN_LIST LIBOMPTARGET_PLUGINS_TO_BUILD)
@@ -207,6 +227,12 @@ configure_file(
 )
 
 include_directories(${LIBOMPTARGET_LLVM_INCLUDE_DIRS})
+if(LIBOMPTARGET_OPENMP_HEADER_FOLDER)
+  include_directories(${LIBOMPTARGET_OPENMP_HEADER_FOLDER})
+else()
+  # A standalone offload build has no libomp build directory.
+  include_directories("${CMAKE_CURRENT_SOURCE_DIR}/../openmp/runtime/src")
+endif()
 
 # This is a list of all the targets that are supported/tested right now.
 set (LIBOMPTARGET_ALL_TARGETS "${LIBOMPTARGET_ALL_TARGETS} aarch64-unknown-linux-gnu")

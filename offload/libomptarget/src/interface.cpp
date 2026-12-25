@@ -20,6 +20,7 @@
 #include "omptarget.h"
 
 #include "Profile.h"
+#include "Shared/CPUDomain.h"
 #include "Shared/EnvironmentVar.h"
 
 #include "Utils/ExponentialBackoff.h"
@@ -51,6 +52,15 @@ using namespace llvm::omp::target::helpers;
 // If DeviceID == OFFLOAD_DEVICE_DEFAULT, set DeviceID to the default device.
 // This step might be skipped if offload is disabled.
 bool checkDevice(int64_t &DeviceID, ident_t *Loc) {
+  // A nested launch could wait on the root executing this region. Refuse
+  // both kernels and data operations before creating any mappings.
+  if (llvm::offload::getCPUDomainDeviceNum() >= 0) {
+    REPORT()
+        << "target construct reached from inside a CPU-group device region";
+    handleTargetOutcome(false, Loc);
+    return true;
+  }
+
   if (OffloadPolicy::get(*PM).Kind == OffloadPolicy::DISABLED) {
     ODBG(ODT_Device) << "Offload is disabled";
     return true;
@@ -107,9 +117,20 @@ EXTERN void __tgt_init_all_rtls() {
 ////////////////////////////////////////////////////////////////////////////////
 /// unloads a target shared library
 EXTERN void __tgt_unregister_lib(__tgt_bin_desc *Desc) {
-  PM->unregisterLib(Desc);
+  unregisterLibrary(Desc);
+}
 
-  deinitRuntime();
+/// Do not start new work on behalf of threads racing process exit. Outside
+/// process exit, a synchronous operation on a dead runtime is still an error.
+template <typename TargetAsyncInfoTy>
+static inline bool admitTarget(const TargetRuntimeUse &Use, int64_t DeviceId) {
+  if (Use)
+    return true;
+  if (targetShuttingDown() &&
+      (std::is_same_v<TargetAsyncInfoTy, TaskAsyncInfoWrapperTy> ||
+       targetProcessExiting()))
+    return false;
+  FATAL_MESSAGE(DeviceId, "%s", "target operation outside runtime lifetime");
 }
 
 template <typename TargetAsyncInfoTy>
@@ -119,6 +140,9 @@ targetData(ident_t *Loc, int64_t DeviceId, int32_t ArgNum, void **ArgsBase,
            map_var_info_t *ArgNames, void **ArgMappers,
            TargetDataFuncPtrTy TargetDataFunction, const char *RegionTypeMsg,
            const char *RegionName) {
+  TargetRuntimeUse Use;
+  if (!admitTarget<TargetAsyncInfoTy>(Use, DeviceId))
+    return;
   assert(PM && "Runtime not initialized");
   static_assert(std::is_convertible_v<TargetAsyncInfoTy &, AsyncInfoTy &>,
                 "TargetAsyncInfoTy must be convertible to AsyncInfoTy.");
@@ -370,6 +394,9 @@ template <typename TargetAsyncInfoTy>
 static inline int targetKernel(ident_t *Loc, int64_t DeviceId, int32_t NumTeams,
                                int32_t ThreadLimit, void *HostPtr,
                                KernelArgsTy *KernelArgs) {
+  TargetRuntimeUse Use;
+  if (!admitTarget<TargetAsyncInfoTy>(Use, DeviceId))
+    return OMP_TGT_SUCCESS;
   assert(PM && "Runtime not initialized");
   static_assert(std::is_convertible_v<TargetAsyncInfoTy &, AsyncInfoTy &>,
                 "Target AsyncInfoTy must be convertible to AsyncInfoTy.");
@@ -530,6 +557,9 @@ EXTERN int __tgt_target_kernel_replay(
     void **TgtArgs, ptrdiff_t *TgtOffsets, int32_t NumArgs, int32_t NumTeams,
     int32_t ThreadLimit, uint32_t SharedMemorySize, uint64_t LoopTripCount,
     KernelReplayOutcomeTy *ReplayOutcome) {
+  TargetRuntimeUse Use;
+  if (!Use)
+    FATAL_MESSAGE(DeviceId, "%s", "target operation outside runtime lifetime");
   assert(PM && "Runtime not initialized");
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   if (checkDevice(DeviceId, Loc)) {
@@ -600,7 +630,6 @@ EXTERN int __tgt_print_device_info(int64_t DeviceId) {
 }
 
 EXTERN void __tgt_target_nowait_query(void **AsyncHandle) {
-  assert(PM && "Runtime not initialized");
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
 
   if (!AsyncHandle || !*AsyncHandle) {
@@ -618,11 +647,24 @@ EXTERN void __tgt_target_nowait_query(void **AsyncHandle) {
       Int64Envar("OMPTARGET_QUERY_COUNT_THRESHOLD", 5),
       Envar<float>("OMPTARGET_QUERY_COUNT_BACKOFF_FACTOR", 0.5f));
 
-  auto *AsyncInfo = (AsyncInfoTy *)*AsyncHandle;
-
   // If the thread is actively waiting on too many target nowait regions, we
   // should use the blocking sync type.
-  if (QueryCounter.isAboveThreshold())
+  auto *AsyncInfo = (AsyncInfoTy *)*AsyncHandle;
+  const bool Blocking = QueryCounter.isAboveThreshold() ||
+                        AsyncInfo->SyncType == AsyncInfoTy::SyncTy::BLOCKING;
+  TargetRuntimeUse Use(Blocking ? TargetRuntimeUse::Kind::Operation
+                                : TargetRuntimeUse::Kind::Poll);
+  if (!Use) {
+    // Shutdown owns the queue now. Let the task end once its device work is
+    // done, so that libomp can stop the thread that polls it.
+    if (targetWorkFinished())
+      *AsyncHandle = nullptr;
+    return;
+  }
+
+  assert(PM && "Runtime not initialized");
+
+  if (Blocking)
     AsyncInfo->SyncType = AsyncInfoTy::SyncTy::BLOCKING;
 
   if (AsyncInfo->synchronize())

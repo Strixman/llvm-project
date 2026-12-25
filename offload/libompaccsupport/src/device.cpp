@@ -1574,7 +1574,12 @@ int32_t DeviceTy::launchKernel(void *TgtEntryPtr, void **TgtVarsPtr,
       OL_KERNEL_LAUNCH_PROP_END};
 
   llvm::SmallVector<size_t> PointerArgSizes;
-  if (!Config.ArgSizes && Config.NumArgs) {
+  // The host launch ABI takes the pointer-sized slots produced by
+  // resolveKernelLaunchParams. The sizes of the mapped objects can be
+  // unrelated to the size or even the count of these slots.
+  const bool HostSlots =
+      getBackend() == OL_PLATFORM_BACKEND_HOST && !KernelArgs.Flags.IsCUDA;
+  if (Config.NumArgs && (!Config.ArgSizes || HostSlots)) {
     PointerArgSizes.assign(Config.NumArgs, sizeof(void *));
     Config.ArgSizes = PointerArgSizes.data();
   }

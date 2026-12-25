@@ -22,6 +22,7 @@
 #include "OpenMP/OMPT/Interface.h"
 #include "OpenMP/omp.h"
 #include "Profile.h"
+#include "Shared/CPUDomain.h"
 
 #include "llvm/ADT/SmallVector.h"
 
@@ -31,6 +32,9 @@
 #include <mutex>
 
 EXTERN void ompx_dump_mapping_tables() {
+  TargetRoutineUse Use;
+  if (!Use)
+    return;
   ident_t Loc = {0, 0, 0, 0, ";libomptarget;libomptarget;0;0;;"};
   auto ExclusiveDevicesAccessor = PM->getExclusiveDevicesAccessor();
   for (auto &Device : PM->devices(ExclusiveDevicesAccessor))
@@ -51,6 +55,9 @@ void *targetLockExplicit(void *HostPtr, size_t Size, int DeviceNum,
 void targetUnlockExplicit(void *HostPtr, int DeviceNum, const char *Name);
 
 EXTERN int omp_get_num_devices(void) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return drainingDeviceCount();
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   size_t NumDevices = PM->getNumDevices();
@@ -63,6 +70,9 @@ EXTERN int omp_get_num_devices(void) {
 EXTERN int omp_get_device_num(void) {
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
+  int Device = llvm::offload::getCPUDomainDeviceNum();
+  if (Device >= 0)
+    return Device;
   int HostDevice = omp_get_initial_device();
 
   ODBG(ODT_Interface) << "Call to " << __func__ << " returning " << HostDevice;
@@ -75,6 +85,9 @@ static inline bool is_initial_device_uid(const char *DeviceUid) {
 }
 
 EXTERN int omp_get_device_from_uid(const char *DeviceUid) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return omp_invalid_device;
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
 
@@ -105,6 +118,9 @@ EXTERN int omp_get_device_from_uid(const char *DeviceUid) {
 }
 
 EXTERN const char *omp_get_uid_from_device(int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return nullptr;
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
 
@@ -136,6 +152,9 @@ EXTERN int omp_get_initial_device(void) {
 }
 
 EXTERN size_t omp_get_gprivate_limit(int DeviceNum, omp_access_t AccessGroup) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return 0;
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   if (isInitialDevice(DeviceNum))
@@ -153,6 +172,9 @@ EXTERN size_t omp_get_gprivate_limit(int DeviceNum, omp_access_t AccessGroup) {
 }
 
 EXTERN void *omp_target_alloc(size_t Size, int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return nullptr;
   TIMESCOPE_WITH_DETAILS("dst_dev=" + std::to_string(DeviceNum) +
                          ";size=" + std::to_string(Size));
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
@@ -160,37 +182,58 @@ EXTERN void *omp_target_alloc(size_t Size, int DeviceNum) {
 }
 
 EXTERN void *llvm_omp_target_alloc_device(size_t Size, int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return nullptr;
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   return targetAllocExplicit(Size, DeviceNum, TARGET_ALLOC_DEVICE, __func__);
 }
 
 EXTERN void *llvm_omp_target_alloc_host(size_t Size, int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return nullptr;
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   return targetAllocExplicit(Size, DeviceNum, TARGET_ALLOC_HOST, __func__);
 }
 
 EXTERN void *llvm_omp_target_alloc_shared(size_t Size, int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return nullptr;
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   return targetAllocExplicit(Size, DeviceNum, TARGET_ALLOC_SHARED, __func__);
 }
 
 EXTERN void omp_target_free(void *Ptr, int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return;
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   return targetFreeExplicit(Ptr, DeviceNum, TARGET_ALLOC_DEFAULT, __func__);
 }
 
 EXTERN void llvm_omp_target_free_device(void *Ptr, int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return;
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   return targetFreeExplicit(Ptr, DeviceNum, TARGET_ALLOC_DEVICE, __func__);
 }
 
 EXTERN void llvm_omp_target_free_host(void *Ptr, int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return;
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   return targetFreeExplicit(Ptr, DeviceNum, TARGET_ALLOC_HOST, __func__);
 }
 
 EXTERN void llvm_omp_target_free_shared(void *Ptre, int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return;
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   return targetFreeExplicit(Ptre, DeviceNum, TARGET_ALLOC_SHARED, __func__);
 }
@@ -207,16 +250,25 @@ EXTERN void *llvm_omp_get_dynamic_shared() {
 
 EXTERN [[nodiscard]] void *llvm_omp_target_lock_mem(void *Ptr, size_t Size,
                                                     int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return nullptr;
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   return targetLockExplicit(Ptr, Size, DeviceNum, __func__);
 }
 
 EXTERN void llvm_omp_target_unlock_mem(void *Ptr, int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return;
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   targetUnlockExplicit(Ptr, DeviceNum, __func__);
 }
 
 EXTERN int omp_target_is_present(const void *Ptr, int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return false;
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   ODBG(ODT_Interface) << "Call to " << __func__ << " for device " << DeviceNum
@@ -254,6 +306,9 @@ EXTERN int omp_target_is_present(const void *Ptr, int DeviceNum) {
 /// Returns true when accessibility is guaranteed otherwise returns false.
 EXTERN int omp_target_is_accessible(const void *Ptr, size_t Size,
                                     int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return false;
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   ODBG(ODT_Interface) << "Call to " << __func__ << " for device " << DeviceNum
@@ -287,6 +342,9 @@ EXTERN int omp_target_is_accessible(const void *Ptr, size_t Size,
 EXTERN int omp_target_memcpy(void *Dst, const void *Src, size_t Length,
                              size_t DstOffset, size_t SrcOffset, int DstDevice,
                              int SrcDevice) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return OFFLOAD_FAIL;
   TIMESCOPE_WITH_DETAILS("dst_dev=" + std::to_string(DstDevice) +
                          ";src_dev=" + std::to_string(SrcDevice) +
                          ";size=" + std::to_string(Length));
@@ -353,6 +411,15 @@ EXTERN int omp_target_memcpy(void *Dst, const void *Src, size_t Length,
 
 // The helper function that calls omp_target_memcpy or omp_target_memcpy_rect
 static int libomp_target_memcpy_async_task(int32_t Gtid, kmp_task_t *Task) {
+  // A helper thread is needed to end the process. Drop the work, as for target
+  // constructs.
+  TargetRuntimeUse Use;
+  if (!Use) {
+    if (Task)
+      delete static_cast<TargetMemcpyArgsTy *>(Task->shareds);
+    return OFFLOAD_SUCCESS;
+  }
+
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   if (Task == nullptr)
     return OFFLOAD_FAIL;
@@ -385,6 +452,15 @@ static int libomp_target_memcpy_async_task(int32_t Gtid, kmp_task_t *Task) {
 }
 
 static int libomp_target_memset_async_task(int32_t Gtid, kmp_task_t *Task) {
+  // A helper thread is needed to end the process. Drop the work, as for target
+  // constructs.
+  TargetRuntimeUse Use;
+  if (!Use) {
+    if (Task)
+      delete static_cast<TargetMemsetArgsTy *>(Task->shareds);
+    return OFFLOAD_SUCCESS;
+  }
+
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   if (!Task)
     return OFFLOAD_FAIL;
@@ -447,6 +523,9 @@ libomp_helper_task_creation(T *Args, int (*Fn)(int32_t, kmp_task_t *),
 
 EXTERN void *omp_target_memset(void *Ptr, int ByteVal, size_t NumBytes,
                                int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return nullptr;
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   ODBG(ODT_Interface) << "Call to " << __func__ << ", device " << DeviceNum
@@ -495,6 +574,9 @@ EXTERN void *omp_target_memset(void *Ptr, int ByteVal, size_t NumBytes,
 EXTERN void *omp_target_memset_async(void *Ptr, int ByteVal, size_t NumBytes,
                                      int DeviceNum, int DepObjCount,
                                      omp_depend_t *DepObjList) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return nullptr;
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   ODBG(ODT_Interface) << "Call to " << __func__ << ", device " << DeviceNum
                       << ", device pointer " << Ptr << ", size " << NumBytes;
@@ -519,6 +601,9 @@ EXTERN int omp_target_memcpy_async(void *Dst, const void *Src, size_t Length,
                                    size_t DstOffset, size_t SrcOffset,
                                    int DstDevice, int SrcDevice,
                                    int DepObjCount, omp_depend_t *DepObjList) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return OFFLOAD_FAIL;
   TIMESCOPE_WITH_DETAILS("dst_dev=" + std::to_string(DstDevice) +
                          ";src_dev=" + std::to_string(SrcDevice) +
                          ";size=" + std::to_string(Length));
@@ -550,6 +635,9 @@ omp_target_memcpy_rect(void *Dst, const void *Src, size_t ElementSize,
                        const size_t *DstOffsets, const size_t *SrcOffsets,
                        const size_t *DstDimensions, const size_t *SrcDimensions,
                        int DstDevice, int SrcDevice) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return OFFLOAD_FAIL;
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   ODBG(ODT_Interface) << "Call to " << __func__ << ", dst device " << DstDevice
                       << ", src device " << SrcDevice << ", dst addr " << Dst
@@ -610,6 +698,9 @@ EXTERN int omp_target_memcpy_rect_async(
     const size_t *Volume, const size_t *DstOffsets, const size_t *SrcOffsets,
     const size_t *DstDimensions, const size_t *SrcDimensions, int DstDevice,
     int SrcDevice, int DepObjCount, omp_depend_t *DepObjList) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return OFFLOAD_FAIL;
   TIMESCOPE_WITH_DETAILS("dst_dev=" + std::to_string(DstDevice) +
                          ";src_dev=" + std::to_string(SrcDevice) +
                          ";size=" + std::to_string(ElementSize) +
@@ -650,6 +741,9 @@ EXTERN int omp_target_memcpy_rect_async(
 EXTERN int omp_target_associate_ptr(const void *HostPtr, const void *DevicePtr,
                                     size_t Size, size_t DeviceOffset,
                                     int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return OFFLOAD_FAIL;
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   ODBG(ODT_Interface) << "Call to " << __func__ << " with host_ptr " << HostPtr
@@ -685,6 +779,9 @@ EXTERN int omp_target_associate_ptr(const void *HostPtr, const void *DevicePtr,
 }
 
 EXTERN int omp_target_disassociate_ptr(const void *HostPtr, int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return OFFLOAD_FAIL;
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   ODBG(ODT_Interface) << "Call to " << __func__ << " with host_ptr " << HostPtr
@@ -716,6 +813,9 @@ EXTERN int omp_target_disassociate_ptr(const void *HostPtr, int DeviceNum) {
 }
 
 EXTERN void *omp_get_mapped_ptr(const void *Ptr, int DeviceNum) {
+  TargetRoutineUse Use;
+  if (!Use)
+    return nullptr;
   TIMESCOPE();
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   ODBG(ODT_Interface) << "Call to " << __func__ << " with ptr " << Ptr
@@ -762,16 +862,6 @@ EXTERN void *omp_get_mapped_ptr(const void *Ptr, int DeviceNum) {
 // ...) so we can synchronize the necessary objects from the offload side.
 EXTERN void __tgt_target_sync(ident_t *loc_ref, int gtid, void *current_task,
                               void *event) {
-  if (!RTLAlive)
-    return;
-
-  RTLOngoingSyncs++;
-  if (!RTLAlive) {
-    RTLOngoingSyncs--;
-    return;
-  }
-
-  syncImplicitInterops(gtid, event);
-
-  RTLOngoingSyncs--;
+  if (TargetRuntimeUse Use{})
+    syncImplicitInterops(gtid, event);
 }
