@@ -9,6 +9,7 @@
 #include "../common/Properties.hpp"
 #include <OffloadAPI.h>
 #include <gtest/gtest.h>
+#include <string>
 
 DeviceInfoProperties JustSupportedProperties = mergeProperties(
     {BoolProperties, IrrelevantForHostGTCapabilitiesProperties,
@@ -136,6 +137,23 @@ TEST_P(olGetHostDeviceInfoTest, InvalidPropSizeSmall) {
   ASSERT_ERROR(OL_ERRC_INVALID_SIZE,
                olGetDeviceInfo(Device, OL_DEVICE_INFO_TYPE,
                                sizeof(DeviceType) - 1, &DeviceType));
+}
+
+// All errors are kept in one place, which several threads can use at once.
+TEST_P(olGetHostDeviceInfoTest, InvalidEnumerationThreaded) {
+  threadify([&](size_t Thread) {
+    for (size_t I = 0; I < 1000; ++I) {
+      std::string Number =
+          std::to_string(OL_DEVICE_INFO_LAST + Thread * 1000 + I);
+      char Value;
+      ol_result_t Result = olGetDeviceInfo(
+          Device, static_cast<ol_device_info_t>(std::stoul(Number)),
+          sizeof(Value), &Value);
+      ASSERT_NE(Result, nullptr);
+      ASSERT_EQ(Result->Code, OL_ERRC_INVALID_ENUMERATION);
+      ASSERT_NE(std::string(Result->Details).find(Number), std::string::npos);
+    }
+  });
 }
 
 TEST_P(olGetHostDeviceInfoTest, InvalidNullPointerPropValue) {

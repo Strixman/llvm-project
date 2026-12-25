@@ -11,6 +11,7 @@
 #include <OffloadAPI.h>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -70,6 +71,9 @@ struct ErrPtrHash {
 using ErrSetT = std::unordered_set<ErrPtrT, ErrPtrHash, ErrPtrEqual>;
 ErrSetT &errors();
 
+// Protects errorStrs() and errors().
+std::mutex &errorsMutex();
+
 namespace {
 ol_errc_t GetErrorCode(std::error_code Code) {
   if (Code.category() ==
@@ -89,6 +93,7 @@ inline ol_result_t llvmErrorToOffloadError(llvm::Error &&Err) {
   ol_errc_t ErrCode = OL_ERRC_UNKNOWN;
   llvm::StringRef Details;
 
+  std::lock_guard<std::mutex> Lock(errorsMutex());
   llvm::handleAllErrors(std::move(Err), [&](llvm::StringError &Err) {
     ErrCode = GetErrorCode(Err.convertToErrorCode());
     Details = errorStrs().insert(Err.getMessage()).first->getKeyData();

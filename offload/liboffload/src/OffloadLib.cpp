@@ -15,14 +15,21 @@
 #include <OffloadAPI.h>
 #include <OffloadPrint.hpp>
 
+// The errors are never destroyed. Threads can still run target tasks, and get
+// errors, while the main thread is in exit() and waits for them.
 llvm::StringSet<> &errorStrs() {
-  static llvm::StringSet<> ErrorStrs;
-  return ErrorStrs;
+  static auto *ErrorStrs = new llvm::StringSet<>();
+  return *ErrorStrs;
 }
 
 ErrSetT &errors() {
-  static ErrSetT Errors{};
-  return Errors;
+  static auto *Errors = new ErrSetT();
+  return *Errors;
+}
+
+std::mutex &errorsMutex() {
+  static auto *Mutex = new std::mutex();
+  return *Mutex;
 }
 
 ol_code_location_t *&currentCodeLocation() {
