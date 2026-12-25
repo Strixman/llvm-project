@@ -12,12 +12,19 @@
 
 #include <cassert>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
 #include "Shared/Debug.h"
 #include "Utils/ELF.h"
 
+#include "llvm/ADT/ScopeExit.h"
+#if defined(_WIN32)
+#include "llvm/Support/DynamicLibrary.h"
+#else
+#include <dlfcn.h>
+#endif
 #include "GlobalHandler.h"
 #include "OffloadAPI.h"
 #include "PluginInterface.h"
@@ -26,7 +33,6 @@
 #include "llvm/Frontend/OpenMP/OMPConstants.h"
 #include "llvm/Frontend/OpenMP/OMPDeviceConstants.h"
 #include "llvm/Frontend/OpenMP/OMPGridValues.h"
-#include "llvm/Support/DynamicLibrary.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
@@ -46,7 +52,6 @@ struct GenELF64DeviceTy;
 struct GenELF64PluginTy;
 
 using llvm::endianness;
-using llvm::sys::DynamicLibrary;
 using namespace error;
 
 /// Class implementing kernel functionalities for GenELF64.
@@ -112,15 +117,25 @@ struct GenELF64DeviceImageTy : public DeviceImageTy {
   /// Create the GenELF64 image with the id and the target image pointer.
   GenELF64DeviceImageTy(int32_t ImageId, GenericDeviceTy &Device,
                         std::unique_ptr<MemoryBuffer> &&TgtImage)
-      : DeviceImageTy(ImageId, Device, std::move(TgtImage)), DynLib() {}
+      : DeviceImageTy(ImageId, Device, std::move(TgtImage)) {}
 
-  /// Getter and setter for the dynamic library.
-  DynamicLibrary &getDynamicLibrary() { return DynLib; }
-  void setDynamicLibrary(const DynamicLibrary &Lib) { DynLib = Lib; }
+#ifdef _WIN32
+  sys::DynamicLibrary Library;
+  std::string Path;
+#else
+  /// Getter and setter for the handle of the loaded image.
+  void *getHandle() const { return Handle.get(); }
+  void setHandle(void *H) {
+    Handle.reset(H, [](void *P) {
+      if (dlclose(P))
+        REPORT() << "Failed to unload target image: " << dlerror();
+    });
+  }
 
 private:
-  /// The dynamic library that loaded the image.
-  DynamicLibrary DynLib;
+  /// The handle of the loaded image, which is closed with the image.
+  std::shared_ptr<void> Handle;
+#endif
 };
 
 /// Class implementing the device functionalities for GenELF64.
@@ -138,13 +153,13 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     return Plugin::success();
   }
 
-  /// Unload the binary image
-  ///
-  /// TODO: This currently does nothing, and should be implemented as part of
-  /// broader memory handling logic for this plugin
+  /// Unload the binary image.
   Error unloadBinaryImpl(DeviceImageTy *Image) override {
-    auto Elf = reinterpret_cast<GenELF64DeviceImageTy *>(Image);
-    DynamicLibrary::closeLibrary(Elf->getDynamicLibrary());
+    auto Elf = static_cast<GenELF64DeviceImageTy *>(Image);
+#ifdef _WIN32
+    sys::DynamicLibrary::closeLibrary(Elf->Library);
+    sys::fs::remove(Elf->Path);
+#endif
     Plugin.free(Elf);
     return Plugin::success();
   }
@@ -179,6 +194,7 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     GenELF64DeviceImageTy *Image = Plugin.allocate<GenELF64DeviceImageTy>();
     new (Image) GenELF64DeviceImageTy(ImageId, *this, std::move(TgtImage));
 
+    scope_exit FreeImage([&] { Plugin.free(Image); });
     SmallString<128> TmpFileName;
     int TmpFileFd;
     if (auto EC = llvm::sys::fs::createTemporaryFile("tmpfile", "tmp",
@@ -188,29 +204,44 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
           "failed to create tmpfile for loading target image: %s",
           EC.message().c_str());
 
+    scope_exit RemoveFile([&] { sys::fs::remove(TmpFileName); });
+
     // Write the image into the temporary file.
     llvm::raw_fd_ostream TmpFile(TmpFileFd, /*shouldClose=*/true);
     TmpFile.write(static_cast<const char *>(Image->getStart()),
                   Image->getSize());
     TmpFile.close();
 
-    if (TmpFile.has_error())
+    if (TmpFile.has_error()) {
+      TmpFile.clear_error();
       return Plugin::error(ErrorCode::HOST_IO,
                            "failed to write target image to tmpfile %s",
                            TmpFileName.c_str());
+    }
 
-    // Load the temporary file as a dynamic library.
-    std::string ErrMsg;
-    DynamicLibrary DynLib =
-        DynamicLibrary::getLibrary(TmpFileName.c_str(), &ErrMsg);
-
-    // Check if the loaded library is valid.
-    if (!DynLib.isValid())
+#ifdef _WIN32
+    std::string Msg;
+    Image->Library = sys::DynamicLibrary::getLibrary(TmpFileName.c_str(), &Msg);
+    if (!Image->Library.isValid())
       return Plugin::error(ErrorCode::INVALID_BINARY,
-                           "failed to load target image: %s", ErrMsg.c_str());
-
-    // Save a reference of the image's dynamic library.
-    Image->setDynamicLibrary(DynLib);
+                           "failed to load target image: %s", Msg.c_str());
+    // Windows keeps a loaded image open until the last handle is closed.
+    Image->Path = TmpFileName.str().str();
+    RemoveFile.release();
+#else
+    // Load the temporary file as a dynamic library, with the flags
+    // llvm::sys::DynamicLibrary uses. That class would also close it when its
+    // static data is destroyed, which can be before the image is unloaded.
+    void *Handle = dlopen(TmpFileName.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+    if (!Handle) {
+      const char *Msg = dlerror();
+      return Plugin::error(ErrorCode::INVALID_BINARY,
+                           "failed to load target image: %s",
+                           Msg ? Msg : "unknown error");
+    }
+    Image->setHandle(Handle);
+#endif
+    FreeImage.release();
 
     return Image;
   }
@@ -455,11 +486,12 @@ public:
     GenELF64DeviceImageTy &GenELF64Image =
         static_cast<GenELF64DeviceImageTy &>(Image);
 
-    // Get dynamic library that has loaded the device image.
-    DynamicLibrary &DynLib = GenELF64Image.getDynamicLibrary();
-
-    // Get the address of the symbol.
-    void *Addr = DynLib.getAddressOfSymbol(GlobalName);
+    // Get the address of the symbol in the loaded image.
+#ifdef _WIN32
+    void *Addr = GenELF64Image.Library.getAddressOfSymbol(GlobalName);
+#else
+    void *Addr = dlsym(GenELF64Image.getHandle(), GlobalName);
+#endif
     if (Addr == nullptr) {
       return Plugin::error(ErrorCode::NOT_FOUND, "failed to load global '%s'",
                            GlobalName);
