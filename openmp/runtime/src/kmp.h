@@ -4339,6 +4339,7 @@ KMP_EXPORT int __kmp_get_teams_thread_limit(void);
 /* Interface target task integration */
 KMP_EXPORT void **__kmpc_omp_get_target_async_handle_ptr(kmp_int32 gtid);
 KMP_EXPORT bool __kmpc_omp_has_task_team(kmp_int32 gtid);
+KMP_EXPORT void __kmpc_finish_target_tasks();
 
 /* Lock interface routines (fast versions with gtid passed in) */
 KMP_EXPORT void __kmpc_init_lock(ident_t *loc, kmp_int32 gtid,
@@ -4560,6 +4561,9 @@ extern void __kmp_hidden_helper_threads_initz_wait();
 extern void __kmp_hidden_helper_initz_release();
 extern void __kmp_hidden_helper_threads_deinitz_wait();
 extern void __kmp_hidden_helper_threads_join();
+#if KMP_OS_LINUX
+extern void __kmp_hidden_helper_threads_destroy();
+#endif
 extern void __kmp_hidden_helper_threads_deinitz_release();
 extern void __kmp_hidden_helper_main_thread_wait();
 extern void __kmp_hidden_helper_worker_thread_wait();

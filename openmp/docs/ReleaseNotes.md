@@ -32,6 +32,16 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   short-lived root thread could exit while such a free was still batched, and
   the batch was later returned into freed memory.
 
+- A thread that ends, or a program that exits, without waiting for its `target
+  nowait` regions no longer hangs if one of them depends on a host task, or if
+  it was handed to a hidden helper that had just become idle.
+
+- `target nowait` no longer crashes if other threads create or enlarge teams
+  while the first such region starts the hidden helper threads.
+
+- A program that ends while `target nowait` regions are pending completes them
+  before the offload runtime shuts down. Previously they could crash.
+
 ### Device Runtime
 
 - Changed the OpenMP DeviceRTL to use 'generic' IR. The

@@ -4182,20 +4182,50 @@ static int __kmp_reset_root(int gtid, kmp_root_t *root) {
   return n;
 }
 
+// Run or wait for everything this idle root still has to finish with the hidden
+// helper team. Call it without any lock, while that team still runs: a helper
+// counts as finished when it idles, so the team can end with a target task that
+// was given to it later still queued, and nothing would ever complete that one.
+static void __kmp_finish_root_tasks(kmp_info_t *self) {
+  // Tasks of this root may be what a helper's task depends on. Run them first.
+  kmp_task_team_t *task_team = self->th.th_task_team;
+  if (task_team != NULL && (task_team->tt.tt_found_proxy_tasks ||
+                            task_team->tt.tt_hidden_helper_task_encountered)) {
+#if OMPT_SUPPORT
+    // the runtime is shutting down so we won't report any events
+    self->th.ompt_thread_info.state = ompt_state_undefined;
+#endif
+    __kmp_task_team_wait(self, self->th.th_team USE_ITT_BUILD_ARG(NULL));
+  }
+  // A helper may still be freeing a task this root allocated, into this root's
+  // memory pools, after the task already counted as done.
+#if KMP_OS_LINUX
+  unsigned spins = 0;
+#endif
+  while (KMP_ATOMIC_LD_ACQ(&self->th.th_hh_tasks_alive) > 0 &&
+         TCR_4(__kmp_init_hidden_helper) &&
+         !TCR_4(__kmp_hidden_helper_team_done)) {
+#if KMP_OS_LINUX
+    // Most final frees finish immediately. A long-running target task must not
+    // keep the exiting root busy for its entire lifetime.
+    if (spins == 100) {
+      struct timespec delay = {0, 1000000};
+      nanosleep(&delay, nullptr);
+      continue;
+    }
+    ++spins;
+#endif
+    KMP_YIELD(TRUE);
+  }
+}
+
 void __kmp_unregister_root_current_thread(int gtid) {
   KA_TRACE(1, ("__kmp_unregister_root_current_thread: enter T#%d\n", gtid));
-  // A hidden helper thread may still be freeing a task this root allocated,
-  // into this root's memory pools, after the task already counted as done.
-  // Wait, without holding any lock, while the helper team still runs.
   if (__kmp_threads && __kmp_threads[gtid]) {
-    kmp_info_t *self = __kmp_threads[gtid];
-    while (KMP_ATOMIC_LD_ACQ(&self->th.th_hh_tasks_alive) > 0 &&
-           TCR_4(__kmp_init_hidden_helper) &&
-           !TCR_4(__kmp_hidden_helper_team_done))
-      KMP_YIELD(TRUE);
+    __kmp_finish_root_tasks(__kmp_threads[gtid]);
 #if USE_FAST_MEMORY
     // Blocks this root freed for other threads go back to them now.
-    __kmp_fast_free_flush(self);
+    __kmp_fast_free_flush(__kmp_threads[gtid]);
 #endif
   }
   /* this lock should be ok, since unregister_root_current_thread is never
@@ -4217,20 +4247,6 @@ void __kmp_unregister_root_current_thread(int gtid) {
   KMP_ASSERT(root->r.r_active == FALSE);
 
   KMP_MB();
-
-  kmp_info_t *thread = __kmp_threads[gtid];
-  kmp_team_t *team = thread->th.th_team;
-  kmp_task_team_t *task_team = thread->th.th_task_team;
-
-  // we need to wait for the proxy tasks before finishing the thread
-  if (task_team != NULL && (task_team->tt.tt_found_proxy_tasks ||
-                            task_team->tt.tt_hidden_helper_task_encountered)) {
-#if OMPT_SUPPORT
-    // the runtime is shutting down so we won't report any events
-    thread->th.ompt_thread_info.state = ompt_state_undefined;
-#endif
-    __kmp_task_team_wait(thread, team USE_ITT_BUILD_ARG(NULL));
-  }
 
   __kmp_reset_root(gtid, root);
 
@@ -6314,10 +6330,36 @@ static void __kmp_itthash_clean(kmp_info_t *th) {
 #endif
 }
 
+// Both the initialization and fork/join locks must be held. A serial root can
+// be allocating its first target task even though r_active is still false.
+static bool __kmp_has_user_roots() {
+  for (int i = 0; i < __kmp_threads_capacity; ++i)
+    if (KMP_UBER_GTID(i) && !KMP_HIDDEN_HELPER_THREAD(i))
+      return true;
+  return false;
+}
+
 static void __kmp_internal_end(void) {
   int i;
 
-  /* First, unregister the library */
+  // Only the hidden helper root may remain. Stop its team while still holding
+  // __kmp_initz_lock: a new root registers under that lock, so none can start
+  // using the team, or the runtime, before the runtime has ended. The helper
+  // root unregisters under __kmp_forkjoin_lock and never takes
+  // __kmp_initz_lock on its way out.
+  if (TCR_4(__kmp_init_hidden_helper) &&
+      !TCR_4(__kmp_hidden_helper_team_done)) {
+    TCW_SYNC_4(__kmp_hidden_helper_team_done, TRUE);
+    __kmp_release_bootstrap_lock(&__kmp_forkjoin_lock);
+    // First release the main thread to let it continue its work
+    __kmp_hidden_helper_main_thread_release();
+    // Wait until the hidden helper team has been destroyed
+    __kmp_hidden_helper_threads_deinitz_wait();
+    __kmp_hidden_helper_threads_join();
+    __kmp_acquire_bootstrap_lock(&__kmp_forkjoin_lock);
+  }
+
+  /* Unregister the library */
   __kmp_unregister_library();
 
 #if KMP_OS_WINDOWS
@@ -6384,6 +6426,10 @@ static void __kmp_internal_end(void) {
       __kmp_reap_thread(thread, 0);
     }
     __kmp_thread_pool_insert_pt = NULL;
+
+#if KMP_OS_LINUX
+    __kmp_hidden_helper_threads_destroy();
+#endif
 
     // Reap teams.
     while (__kmp_team_pool != NULL) { // Loop thru all the teams in the pool.
@@ -6461,15 +6507,13 @@ void __kmp_internal_end_library(int gtid_req) {
     return;
   }
 
-  // If hidden helper team has been initialized, we need to deinit it
-  if (TCR_4(__kmp_init_hidden_helper) &&
-      !TCR_4(__kmp_hidden_helper_team_done)) {
-    TCW_SYNC_4(__kmp_hidden_helper_team_done, TRUE);
-    // First release the main thread to let it continue its work
-    __kmp_hidden_helper_main_thread_release();
-    // Wait until the hidden helper team has been destroyed
-    __kmp_hidden_helper_threads_deinitz_wait();
-    __kmp_hidden_helper_threads_join();
+  // exit() on a hidden helper thread cannot join the helper team. Leave the
+  // runtime as it is for the rest of process shutdown, as for a worker thread
+  // below.
+  int caller = (gtid_req >= 0) ? gtid_req : __kmp_gtid_get_specific();
+  if (KMP_HIDDEN_HELPER_THREAD(caller)) {
+    __kmp_unregister_library();
+    return;
   }
 
   KMP_MB(); /* Flush all pending memory write invalidates.  */
@@ -6545,7 +6589,18 @@ void __kmp_internal_end_library(int gtid_req) {
      __kmp_internal_end_*.  */
   __kmp_acquire_bootstrap_lock(&__kmp_forkjoin_lock);
 
-  /* now we can safely conduct the actual termination */
+#if KMP_OS_LINUX
+  // exit() need not be called by the last root. Do not join the helpers or
+  // free another root's state underneath it. Its work can be unbounded, so
+  // leave cleanup to the last root or the OS at process exit.
+  if (__kmp_has_user_roots()) {
+    __kmp_unregister_library();
+    __kmp_release_bootstrap_lock(&__kmp_forkjoin_lock);
+    __kmp_release_bootstrap_lock(&__kmp_initz_lock);
+    return;
+  }
+#endif
+
   __kmp_internal_end();
 
   __kmp_release_bootstrap_lock(&__kmp_forkjoin_lock);
@@ -6567,8 +6622,6 @@ void __kmp_internal_end_library(int gtid_req) {
 } // __kmp_internal_end_library
 
 void __kmp_internal_end_thread(int gtid_req) {
-  int i;
-
   /* if we have already cleaned up, don't try again, it wouldn't be pretty */
   /* this shouldn't be a race condition because __kmp_internal_end() is the
    * only place to clear __kmp_serial_init */
@@ -6675,32 +6728,10 @@ void __kmp_internal_end_thread(int gtid_req) {
   /* should we finish the run-time?  are all siblings done? */
   __kmp_acquire_bootstrap_lock(&__kmp_forkjoin_lock);
 
-  for (i = 0; i < __kmp_threads_capacity; ++i) {
-    if (KMP_UBER_GTID(i) && !KMP_HIDDEN_HELPER_THREAD(i)) {
-      KA_TRACE(
-          10,
-          ("__kmp_internal_end_thread: remaining sibling task: gtid==%d\n", i));
-      __kmp_release_bootstrap_lock(&__kmp_forkjoin_lock);
-      __kmp_release_bootstrap_lock(&__kmp_initz_lock);
-      return;
-    }
-  }
-
-  // Only the hidden helper root may remain. Stop its team while still holding
-  // __kmp_initz_lock: a new root registers under that lock, so none can start
-  // using the team, or the runtime, before the runtime has ended. The helper
-  // root unregisters under __kmp_forkjoin_lock and never takes
-  // __kmp_initz_lock on its way out.
-  if (TCR_4(__kmp_init_hidden_helper) &&
-      !TCR_4(__kmp_hidden_helper_team_done)) {
-    TCW_SYNC_4(__kmp_hidden_helper_team_done, TRUE);
+  if (__kmp_has_user_roots()) {
     __kmp_release_bootstrap_lock(&__kmp_forkjoin_lock);
-    // First release the main thread to let it continue its work
-    __kmp_hidden_helper_main_thread_release();
-    // Wait until the hidden helper team has been destroyed
-    __kmp_hidden_helper_threads_deinitz_wait();
-    __kmp_hidden_helper_threads_join();
-    __kmp_acquire_bootstrap_lock(&__kmp_forkjoin_lock);
+    __kmp_release_bootstrap_lock(&__kmp_initz_lock);
+    return;
   }
 
   /* now we can safely conduct the actual termination */
