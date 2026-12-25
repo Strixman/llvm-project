@@ -2336,7 +2336,7 @@ void ___kmpc_free(int gtid, void *ptr, omp_allocator_handle_t allocator) {
   oal = (omp_allocator_handle_t)al; // cast to void* for comparisons
   KMP_DEBUG_ASSERT(al);
 
-  if (allocator > kmp_max_mem_alloc && kmp_target_unlock_mem && al->pinned) {
+  if (oal > kmp_max_mem_alloc && kmp_target_unlock_mem && al->pinned) {
     kmp_int32 device =
         __kmp_threads[gtid]->th.th_current_task->td_icvs.default_device;
     kmp_target_unlock_mem(desc.ptr_alloc, device);
