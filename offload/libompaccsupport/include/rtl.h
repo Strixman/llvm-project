@@ -18,6 +18,7 @@
 #include "omptarget.h"
 
 #include <cstdint>
+#include <deque>
 #include <map>
 
 /// Map between the host entry begin and the translation table. Each
@@ -26,19 +27,23 @@
 /// are trying to (re)register an existing lib or really have a new one.
 struct TranslationTable {
   __tgt_target_table HostTable;
-  llvm::SmallVector<__tgt_target_table> DeviceTables;
+  // References to the elements stay valid when a table gains a device.
+  std::deque<__tgt_target_table> DeviceTables;
 
   // Image assigned to a given device.
   llvm::SmallVector<__tgt_device_image *>
       TargetsImages; // One image per device ID.
 
   // Arrays of entries active on the device.
-  llvm::SmallVector<llvm::SmallVector<llvm::offloading::EntryTy>>
+  std::deque<llvm::SmallVector<llvm::offloading::EntryTy>>
       TargetsEntries; // One table per device ID.
 
   // Table of entry points or NULL if it was not already computed.
   llvm::SmallVector<__tgt_target_table *>
       TargetsTable; // One table per device ID.
+
+  // Tells this registration from a later one of a library at the same address.
+  uint64_t Id = 0;
 };
 typedef std::map<llvm::offloading::EntryTy *, TranslationTable>
     HostEntriesBeginToTransTableTy;

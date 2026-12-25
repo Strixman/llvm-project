@@ -92,7 +92,10 @@ struct PluginManager {
 
   /// Translation table retrieved from the binary
   HostEntriesBeginToTransTableTy HostEntriesBeginToTransTable;
-  std::mutex TrlTblMtx; ///< For Translation Table
+  /// For Translation Table. A library that is loaded or unloaded takes it while
+  /// it holds the lock of the dynamic loader, so never call into the loader, or
+  /// wait for a thread that may do so, while holding it.
+  std::mutex TrlTblMtx;
   /// Host offload entries in order of image registration
   llvm::SmallVector<llvm::offloading::EntryTy *>
       HostEntriesBeginRegistrationOrder;
@@ -170,6 +173,13 @@ private:
   RequirementCollection Requirements;
 
   std::mutex RTLsMtx; ///< For RTLs
+
+  /// Serializes the loading of images. It is taken before TrlTblMtx, and never
+  /// to register or unregister a library.
+  std::mutex LoadMtx;
+
+  /// The number of translation tables created so far. Protected by TrlTblMtx.
+  uint64_t NumTranslationTables = 0;
 
   /// Devices associated with plugins, accesses to the container are exclusive.
   ProtectedObj<DeviceContainerTy> Devices;
