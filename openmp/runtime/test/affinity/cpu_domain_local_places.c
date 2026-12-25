@@ -6,6 +6,10 @@
 // RUN: env OMP_PLACES=threads OMP_PROC_BIND=spread,close %libomp-run nested
 // RUN: env OMP_PLACES=threads OMP_PROC_BIND=close,spread %libomp-run wrap
 // RUN: env OMP_PLACES=cores OMP_PROC_BIND=spread,close %libomp-run cores
+// RUN: env OMP_PLACES=threads OMP_PROC_BIND=close %libomp-run outside
+// RUN: env OMP_PLACES=threads OMP_PROC_BIND=spread %libomp-run outside
+// RUN: env OMP_PLACES=threads OMP_PROC_BIND=primary %libomp-run outside primary
+// RUN: env OMP_PLACES=threads OMP_PROC_BIND=spread,close %libomp-run outside nested
 // RUN: env KMP_AFFINITY=verbose,granularity=fine,compact %libomp-run
 // RUN: env KMP_AFFINITY=granularity=socket,compact,duplicates %libomp-run single
 // REQUIRES: linux, affinity, multicpu
@@ -18,6 +22,7 @@
 
 static int cpus[CPU_SETSIZE], count, places, device, nested, primary, wrap;
 static int wrapped;
+static unsigned char admitted[CPU_SETSIZE];
 static cpu_set_t expected[CPU_SETSIZE];
 
 static void check_place(void) {
@@ -114,7 +119,7 @@ static void region(void *unused) {
 }
 
 static void *root(void *unused) {
-  if (cpu_domain_enter(device, cpus, count))
+  if (cpu_domain_enter(device, cpus, count, admitted))
     abort();
   if (cpu_domain_run(region, NULL) || cpu_domain_run(region, NULL))
     abort();
@@ -135,7 +140,8 @@ static void exercise(void) {
   count = places = wrapped = 0;
 }
 
-static void add_cpu(int cpu) {
+static void add_cpu(int cpu, int outside) {
+  admitted[count] = outside;
   cpus[count++] = cpu;
   CPU_ZERO(&expected[places]);
   CPU_SET(cpu, &expected[places]);
@@ -151,6 +157,23 @@ int main(int argc, char **argv) {
   wrap = !strcmp(mode, "wrap");
   int cores = !strcmp(mode, "cores");
   nested = wrap || cores || !strcmp(mode, "nested");
+  if (argc > 1 && !strcmp(argv[1], "outside")) {
+    // Re-exec so topology discovery sees only the CPU we leave on the host.
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    char list[8192] = "";
+    for (int c = 0; c < CPU_SETSIZE; ++c)
+      if (CPU_ISSET(c, &start)) {
+        if (!CPU_COUNT(&one))
+          CPU_SET(c, &one);
+        else
+          snprintf(list + strlen(list), sizeof(list) - strlen(list), "%d,", c);
+      }
+    if (!*list || sched_setaffinity(0, sizeof(one), &one))
+      abort();
+    execl("/proc/self/exe", argv[0], "admit", list, mode, (char *)NULL);
+    abort();
+  }
   if (!inside(&start) || last_cpu() < 0 || cpu_domain_prepare())
     abort();
   if (!strcmp(mode, "single")) {
@@ -158,9 +181,13 @@ int main(int argc, char **argv) {
     // thread. Only the CPU in this domain may contribute a place.
     for (int c = CPU_SETSIZE - 1; c >= 0; --c)
       if (CPU_ISSET(c, &start)) {
-        add_cpu(c);
+        add_cpu(c, 0);
         break;
       }
+    exercise();
+  } else if (argc > 2 && !strcmp(argv[1], "admit")) {
+    for (char *p = strtok(argv[2], ","); p; p = strtok(NULL, ","))
+      add_cpu(atoi(p), 1);
     exercise();
   } else {
     int host = omp_get_num_places();
@@ -177,7 +204,7 @@ int main(int argc, char **argv) {
         CHECK(omp_get_place_num_procs(p) == 1, "expected thread places");
         omp_get_place_proc_ids(p, ids);
         if (CPU_ISSET(ids[0], &sparse))
-          add_cpu(ids[0]);
+          add_cpu(ids[0], 0);
       }
       CHECK(count == CPU_COUNT(&sparse), "sparse CPUs missing");
       exercise();
@@ -187,7 +214,7 @@ int main(int argc, char **argv) {
       for (int p = 0; p < host; ++p) {
         int ids[CPU_SETSIZE], n = omp_get_place_num_procs(p);
         omp_get_place_proc_ids(p, ids);
-        add_cpu(ids[0]);
+        add_cpu(ids[0], 0);
         if (p % 2 == 0)
           for (int i = 1; i < n; ++i) {
             cpus[count++] = ids[i];
@@ -203,9 +230,9 @@ int main(int argc, char **argv) {
         int ids[CPU_SETSIZE], n = omp_get_place_num_procs(p);
         omp_get_place_proc_ids(p, ids);
         if (cores && n > side)
-          add_cpu(ids[side]);
+          add_cpu(ids[side], 0);
         else if (!cores && p % 2 == side)
-          add_cpu(ids[0]);
+          add_cpu(ids[0], 0);
       }
       exercise();
     }

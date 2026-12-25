@@ -32,6 +32,9 @@ inline constexpr const char *GroupsEnvVar = CPUGroupsEnvVar;
 struct CPUGroup {
   std::string Name;
   std::vector<int> CPUs;
+  /// Per entry of CPUs: non-zero if a platform module admitted that CPU, that
+  /// is, it is outside the CPU set the process started with.
+  std::vector<unsigned char> Admitted;
 };
 
 /// Parse a Linux CPU list such as "0-3,8,10-11" into ascending, distinct OS
@@ -45,6 +48,8 @@ struct CPUFacts {
   std::vector<int> Online;   ///< /sys/devices/system/cpu/online
   /// True if the CPU is in the set the process started with.
   function_ref<bool(int)> StartupAllowed;
+  /// CPUs a platform module admits beyond that set.
+  std::vector<int> PlatformAdmitted;
 };
 
 /// Parse and validate the whole variable. On success every group is valid;

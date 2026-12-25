@@ -694,7 +694,7 @@ internal mechanism, used by the host plugin's CPU groups
 (`LIBOMPTARGET_HOST_CPU_GROUPS`, see the `libomptarget` section); programs do
 not call it. The plugin obtains an immutable function table from the weak
 reference to `__kmpc_get_cpu_domain_interface`. The argument is an exact ABI
-generation (2 in this build). The getter returns null for an unknown generation.
+generation (1 in this build). The getter returns null for an unknown generation.
 An incompatible signature requires a new generation. Within a generation,
 fields may only be appended. A consumer checks the size of the required
 prefix before use and checks each optional extension separately. Use the
@@ -1077,10 +1077,11 @@ list uses the Linux format, such as `0-3,8,10-11`. The whole variable is
 refused if any group fails a rule: an empty group or a missing `:`, a bad
 name, a CPU that is not a possible CPU of this system, a CPU in two groups, an
 offline CPU, or a CPU that is not authorized. A CPU is authorized if it is in
-the CPU set the process started with. A refused variable
+the CPU set the process started with, or if the platform build of the plugin
+admits it (see below); being online never authorizes a CPU. A refused variable
 gives no host-plugin devices and prints one error naming the token and the
 rule, for example `LIBOMPTARGET_HOST_CPU_GROUPS refused: CPU 4 of group 'x' is
-not in the CPU set this process started with`.
+not in the CPU set this process started with, and no platform admits it`.
 CPU groups need the shared libomp the program uses; with a static libomp the
 variable is refused.
 
@@ -1172,6 +1173,10 @@ root's start (with its stack size and wait
 time) and stop, and on RISC-V the extensions and vector length found for each
 group and for the start-up CPUs, and the extensions assumed for the whole
 machine.
+
+**K3 extension.** The board build can admit locked A100 CPUs. It checks
+effective user ID zero again before the per-thread unlock. The generic
+build permits only startup CPUs. Do not mix their private interfaces.
 
 #### LIBOMPTARGET_HOST_ZERO_COPY
 

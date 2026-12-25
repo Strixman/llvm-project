@@ -54,7 +54,7 @@ static void *device_root(void *arg) {
   for (int i = 0; i < CPU_SETSIZE; ++i)
     if (CPU_ISSET(i, &s))
       cpus[n++] = i;
-  CHECK(cpu_domain_enter(DEVICE, cpus, n) == 0, "enter failed");
+  CHECK(cpu_domain_enter(DEVICE, cpus, n, NULL) == 0, "enter failed");
   CHECK(cpu_domain_run(region, 0) == 0, "run failed");
   return 0;
 }

@@ -26,7 +26,7 @@ static void region(void *arg) { grow_shrink((int)(long)arg); }
 
 static void *device_root(void *arg) {
   long device = (long)arg;
-  if (cpu_domain_enter(device, &cpu, 1) != 0)
+  if (cpu_domain_enter(device, &cpu, 1, NULL) != 0)
     abort();
   CHECK(cpu_domain_run(region, arg) == 0, "run failed");
   return 0;

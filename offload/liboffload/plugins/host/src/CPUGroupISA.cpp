@@ -81,6 +81,8 @@ llvm::offload::plugin::cpugroups::riscvExtensionNames(const RISCVCPUSetISA &S) {
   for (const auto &E : ImaExt0Names)
     if (S.ImaExt0 & (1ULL << E.Bit))
       Names.insert(E.Name);
+  for (const std::string &E : S.PlatformExtensions)
+    Names.insert(E);
   // LLVM also names an umbrella extension once all of its parts are present
   // (rv64gc_zba_zbb_zbs implies b), so a set has it when it has the parts.
   // Later entries may use earlier ones.

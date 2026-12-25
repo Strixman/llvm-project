@@ -38,7 +38,7 @@ std::string errorOf(StringRef Value, const CPUFacts &Facts) {
 struct SparseMachine : ::testing::Test {
   static bool startedOn(int CPU) { return CPU == 0 || CPU == 1 || CPU == 8; }
   static bool startedOnAll(int) { return true; }
-  CPUFacts Facts{{0, 1, 8, 9, 64}, {0, 1, 8, 64}, startedOn};
+  CPUFacts Facts{{0, 1, 8, 9, 64}, {0, 1, 8, 64}, startedOn, {}};
 };
 
 TEST_F(SparseMachine, IDsAreCheckedAgainstThePossibleSetNotTheCount) {
@@ -65,6 +65,13 @@ TEST_F(SparseMachine, OfflineAndUnauthorizedCPUs) {
                 .find("CPU 64 of group 'a' is not in the "
                       "CPU set this process started with"),
             std::string::npos);
+  Facts.PlatformAdmitted = {64};
+  auto GroupsOrErr = parseGroups("a:8;b:0,64", Facts);
+  ASSERT_TRUE(bool(GroupsOrErr)) << toString(GroupsOrErr.takeError());
+  EXPECT_EQ((*GroupsOrErr)[0].Admitted, (std::vector<unsigned char>{0}));
+  EXPECT_EQ((*GroupsOrErr)[1].Admitted, (std::vector<unsigned char>{0, 1}));
+  // Admitting one CPU does not let another in.
+  EXPECT_NE(errorOf("a:1,9", Facts).find("CPU 9"), std::string::npos);
 }
 
 TEST(CPUList, Syntax) {

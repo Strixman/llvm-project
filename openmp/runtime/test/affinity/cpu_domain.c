@@ -86,12 +86,13 @@ static void region(void *arg) {
 static void *device_root(void *arg) {
   (void)arg;
   int bad[] = {CPU_SETSIZE * 4};
-  CHECK(cpu_domain_enter(DEVICE, bad, 1) == 2, "bad CPU accepted");
-  CHECK(cpu_domain_enter(-1, &domain_cpu, 1) == 2,
+  CHECK(cpu_domain_enter(DEVICE, bad, 1, NULL) == 2, "bad CPU accepted");
+  CHECK(cpu_domain_enter(-1, &domain_cpu, 1, NULL) == 2,
         "negative device number accepted");
   CHECK(cpu_domain_run(region, 0) == 3, "run before enter accepted");
-  CHECK(cpu_domain_enter(DEVICE, &domain_cpu, 1) == 0, "enter failed");
-  CHECK(cpu_domain_enter(DEVICE, &domain_cpu, 1) == 3, "second enter accepted");
+  CHECK(cpu_domain_enter(DEVICE, &domain_cpu, 1, NULL) == 0, "enter failed");
+  CHECK(cpu_domain_enter(DEVICE, &domain_cpu, 1, NULL) == 3,
+        "second enter accepted");
   for (int r = 0; r < 3; ++r)
     CHECK(cpu_domain_run(region, 0) == 0, "run failed");
   CHECK(inside(&domain_set), "root left its domain");
@@ -105,7 +106,7 @@ static void *late_root(void *arg) {
   {
     CHECK(cpu_domain_device_num() == -1, "late root already in a domain");
   }
-  CHECK(cpu_domain_enter(DEVICE, &domain_cpu, 1) == 3,
+  CHECK(cpu_domain_enter(DEVICE, &domain_cpu, 1, NULL) == 3,
         "enter accepted after a parallel region");
   return 0;
 }

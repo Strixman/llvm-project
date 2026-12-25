@@ -41,8 +41,7 @@ int main(int argc, char **argv) {
   CHECK(!__kmpc_get_cpu_domain_interface(0), "invalid version accepted");
   CHECK(!__kmpc_get_cpu_domain_interface(UINT32_MAX),
         "unknown version accepted");
-  CHECK(DOMAIN_API->version == KMP_CPU_DOMAIN_INTERFACE_VERSION,
-        "unexpected interface version");
+  CHECK(DOMAIN_API->version == 1, "unexpected interface version");
   CHECK(DOMAIN_API->size == sizeof(kmp_cpu_domain_interface_t),
         "unexpected interface size");
   CHECK(DOMAIN_API->fork_call == (void *)&__kmpc_fork_call,

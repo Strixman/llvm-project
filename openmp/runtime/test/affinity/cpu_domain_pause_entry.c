@@ -41,7 +41,7 @@ static void region(void *unused) {
 }
 static void *root(void *unused) {
   hold_here = 1;
-  CHECK(cpu_domain_enter(7, &cpu, 1) == 0, "entry failed");
+  CHECK(cpu_domain_enter(7, &cpu, 1, NULL) == 0, "entry failed");
   CHECK(cpu_domain_run(region, NULL) == 0, "region failed");
   return NULL;
 }

@@ -53,7 +53,7 @@ struct Latch {
 };
 
 struct Fake {
-  CPUGroup Group{"g", {0}};
+  CPUGroup Group{"g", {0}, {0}};
   std::atomic<int> Creates{0}, Enters{0}, Runs{0}, Lookups{0};
   int EnterResult = 0, CreateError = 0, WaitUs = 0;
   int Device = 3, Num = 5, Initial = 5;
@@ -64,7 +64,7 @@ struct Fake {
   RootOps ops() {
     RootOps Ops;
     Ops.Prepare = [] { return 0; };
-    Ops.Enter = [this](int N, const int *, int) {
+    Ops.Enter = [this](int N, const int *, int, const unsigned char *) {
       ++Enters;
       if (EnterResult)
         return EnterResult;

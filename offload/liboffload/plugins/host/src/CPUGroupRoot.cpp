@@ -317,16 +317,21 @@ void *GroupRoot::rootMain(void *Arg) {
   GroupRoot &R = *static_cast<GroupRoot *>(Arg);
   R.hook(RootStep::RootStarted);
   std::string Err;
-  {
+  if (R.Ops.PrepareRootThread)
+    Err = R.Ops.PrepareRootThread();
+  if (Err.empty()) {
     // DeviceNum was stored under Lock before the starter was elected;
     // pthread_create orders it before this read.
     int Rc = R.Ops.Enter(R.DeviceNum, R.Group.CPUs.data(),
-                         static_cast<int>(R.Group.CPUs.size()));
+                         static_cast<int>(R.Group.CPUs.size()),
+                         R.Group.Admitted.data());
     if (Rc)
       Err = "CPU group '" + R.Group.Name + "': libomp could not bind its " +
             "root to CPUs " + cpuList(R.Group.CPUs) + " (error " +
             std::to_string(Rc) + ")";
   }
+  if (Err.empty() && R.Ops.CheckRootThread)
+    Err = R.Ops.CheckRootThread();
 #ifdef __linux__
   // Name the root itself. It may have already exited by the time the
   // starter records its handle.

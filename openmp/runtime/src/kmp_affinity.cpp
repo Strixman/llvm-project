@@ -4739,8 +4739,8 @@ static void __kmp_affinity_get_mask_topology_info(const kmp_affin_mask_t *mask,
 // Preserve the parser's order, including explicit places and partial cores.
 // The host arrays are shared by all roots, so never edit them in place.
 void __kmp_affinity_build_domain_places(kmp_affinity_t &local,
-                                        kmp_affin_mask_t *domain,
-                                        int num_cpus) {
+                                        kmp_affin_mask_t *domain, int num_cpus,
+                                        bool admitted) {
   const kmp_affinity_t &host = __kmp_affinity;
   local = {};
   kmp_affin_mask_t *covered, *part;
@@ -4821,6 +4821,18 @@ void __kmp_affinity_build_domain_places(kmp_affinity_t &local,
       KMP_CPU_AND(part, domain);
       if (KMP_CPU_ISSET(cpu, part))
         append(part);
+    }
+    // Entry verified admission for every CPU outside the host mask.
+    if (admitted) {
+      int cpu;
+      KMP_CPU_SET_ITERATE(cpu, domain) {
+        if (!KMP_CPU_ISSET(cpu, domain) || KMP_CPU_ISSET(cpu, covered) ||
+            KMP_CPU_ISSET(cpu, __kmp_affin_fullMask))
+          continue;
+        KMP_CPU_ZERO(part);
+        KMP_CPU_SET(cpu, part);
+        append(part);
+      }
     }
   }
   KMP_CPU_FREE(part);

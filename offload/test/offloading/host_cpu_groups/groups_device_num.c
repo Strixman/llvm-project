@@ -55,7 +55,7 @@ static void region(void *unused) {
 }
 
 static void *root(void *arg) {
-  if (domain->enter(device, arg, 1) || domain->run(region, NULL))
+  if (domain->enter(device, arg, 1, NULL) || domain->run(region, NULL))
     abort();
   return NULL;
 }

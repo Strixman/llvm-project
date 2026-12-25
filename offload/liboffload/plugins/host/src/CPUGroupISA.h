@@ -37,6 +37,8 @@ struct RISCVCPUSetISA {
   uint64_t ImaExt0 = 0;
   /// Smallest VLEN in bits over the set, if known.
   std::optional<unsigned> VLen;
+  /// Extensions the platform knows every CPU has and the kernel cannot report.
+  std::vector<std::string> PlatformExtensions;
 };
 
 /// Extension names a set has, including those its reported extensions imply.

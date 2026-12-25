@@ -41,13 +41,15 @@ static void region(void *arg) {
 
 static void *short_root(void *arg) {
   root_tid = syscall(SYS_gettid);
-  CHECK(cpu_domain_enter(*(int *)arg, &domain_cpu, 1) == 0, "enter failed");
+  CHECK(cpu_domain_enter(*(int *)arg, &domain_cpu, 1, NULL) == 0,
+        "enter failed");
   CHECK(cpu_domain_run(region, arg) == 0, "run failed");
   return 0;
 }
 
 static void *waiting_root(void *arg) {
-  CHECK(cpu_domain_enter(*(int *)arg, &domain_cpu, 1) == 0, "enter failed");
+  CHECK(cpu_domain_enter(*(int *)arg, &domain_cpu, 1, NULL) == 0,
+        "enter failed");
   CHECK(cpu_domain_run(region, arg) == 0, "run failed");
   pthread_mutex_lock(&lock);
   entered = 1;

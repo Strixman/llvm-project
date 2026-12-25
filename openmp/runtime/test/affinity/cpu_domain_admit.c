@@ -3,8 +3,14 @@
 // RUN: env KMP_AFFINITY=norespect,compact %libomp-run
 // REQUIRES: linux, affinity, multicpu
 
-// Even with KMP_AFFINITY=norespect, domains must stay inside the startup
-// mask. Re-exec with one CPU to exercise both valid and invalid requests.
+// libomp refuses domain CPUs outside the mask the process started with,
+// unless the caller marks that very CPU as admitted by a platform module.
+// KMP_AFFINITY=norespect widens libomp's own mask, but not what a domain may
+// use.
+//
+// The test narrows its own affinity to one CPU and re-executes itself, so
+// libomp starts with that one CPU; another CPU then plays the role of a CPU
+// that only a platform module may admit.
 
 #include "cpu_domain.h"
 #include <pthread.h>
@@ -16,10 +22,16 @@ static int inside_cpu, outside_cpu;
 static void *device_root(void *arg) {
   (void)arg;
   int both[2] = {inside_cpu, outside_cpu};
-  CHECK(cpu_domain_enter(7, &outside_cpu, 1) == 2, "outside CPU accepted");
-  CHECK(cpu_domain_enter(7, both, 2) == 2, "mixed mask accepted");
-  CHECK(cpu_domain_enter(7, &inside_cpu, 1) == 0, "valid CPU refused");
-  CHECK(sched_getcpu() == inside_cpu, "root outside its domain");
+  unsigned char wrong[2] = {1, 0}, right[2] = {0, 1};
+  CHECK(cpu_domain_enter(7, &outside_cpu, 1, NULL) == 2,
+        "CPU outside the start-up mask accepted without admission");
+  CHECK(cpu_domain_enter(7, both, 2, wrong) == 2,
+        "admission of one CPU let another CPU in");
+  CHECK(cpu_domain_enter(-1, both, 2, right) == 2,
+        "negative device number accepted");
+  CHECK(cpu_domain_enter(7, both, 2, right) == 0, "admitted CPU refused");
+  int cpu = sched_getcpu();
+  CHECK(cpu == inside_cpu || cpu == outside_cpu, "root outside its domain");
   CHECK(cpu_domain_device_num() == 7, "device number not the one passed");
   return 0;
 }

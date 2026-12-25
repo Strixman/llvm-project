@@ -6,14 +6,29 @@ endif()
 # Create the library and add the default arguments.
 add_target_library(LLVMOffloadPlugin.host ${machine})
 
+# Downstream: on riscv64 the SpacemiT K3 platform replaces the generic one.
+# A group root runs the module, the root routine and the plugin code that
+# calls it on its creator's X100 CPU before it unlocks itself onto A100 CPUs,
+# so these files must contain no vector instruction.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64$")
+  set(cpu_group_platform src/CPUGroupPlatformSpacemitK3.cpp)
+  set_source_files_properties(src/CPUGroupPlatformSpacemitK3.cpp
+                              src/CPUGroupRoot.cpp src/rtl.cpp
+                              PROPERTIES COMPILE_OPTIONS "-march=rv64gc")
+else()
+  set(cpu_group_platform src/CPUGroupPlatformDefault.cpp)
+endif()
+
 target_sources(LLVMOffloadPlugin.host PRIVATE src/rtl.cpp)
 if(OMPTARGET_HOST_CPU_GROUPS)
   target_compile_definitions(LLVMOffloadPlugin.host PRIVATE OMPTARGET_HOST_CPU_GROUPS)
   target_sources(LLVMOffloadPlugin.host PRIVATE
     src/CPUGroups.cpp
     src/CPUGroupISA.cpp
-    src/CPUGroupRoot.cpp)
+    src/CPUGroupRoot.cpp
+    ${cpu_group_platform})
 endif()
+
 
 target_include_directories(LLVMOffloadPlugin.host PRIVATE
                            ${LIBOMPTARGET_INCLUDE_DIR})

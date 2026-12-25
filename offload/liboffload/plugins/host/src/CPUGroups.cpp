@@ -92,6 +92,8 @@ llvm::offload::plugin::cpugroups::parseGroups(StringRef Value,
   auto Contains = [](const std::vector<int> &Set, int CPU) {
     return std::binary_search(Set.begin(), Set.end(), CPU);
   };
+  std::vector<int> Admitted = Facts.PlatformAdmitted;
+  llvm::sort(Admitted);
 
   std::vector<CPUGroup> Groups;
   SmallVector<StringRef> Specs;
@@ -114,7 +116,7 @@ llvm::offload::plugin::cpugroups::parseGroups(StringRef Value,
     if (!CPUsOrErr)
       return groupsError("group '" + Name +
                          "': " + toString(CPUsOrErr.takeError()));
-    CPUGroup Group{Name.str(), std::move(*CPUsOrErr)};
+    CPUGroup Group{Name.str(), std::move(*CPUsOrErr), {}};
     for (int CPU : Group.CPUs) {
       if (!Contains(Facts.Possible, CPU))
         return groupsError("CPU " + Twine(CPU) + " of group '" + Name +
@@ -127,10 +129,11 @@ llvm::offload::plugin::cpugroups::parseGroups(StringRef Value,
         return groupsError("CPU " + Twine(CPU) + " of group '" + Name +
                            "' is offline");
       bool Started = Facts.StartupAllowed(CPU);
-      if (!Started)
+      if (!Started && !Contains(Admitted, CPU))
         return groupsError("CPU " + Twine(CPU) + " of group '" + Name +
                            "' is not in the CPU set this process started "
-                           "with");
+                           "with, and no platform admits it");
+      Group.Admitted.push_back(!Started);
     }
     Groups.push_back(std::move(Group));
   }

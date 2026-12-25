@@ -818,7 +818,7 @@ static int __kmp_reserve_threads(kmp_root_t *root, kmp_team_t *parent_team,
   }
 #endif /* USE_LOAD_BALANCE */
   else if (__kmp_global.g.g_dynamic_mode == dynamic_thread_limit) {
-    new_nthreads = __kmp_avail_proc - __kmp_nth +
+    new_nthreads = __kmp_avail_proc + KMP_DOMAIN_EXTRA_PROCS() - __kmp_nth +
                    (root->r.r_active ? 1 : root->r.r_hot_team->t.t_nproc);
     if (new_nthreads <= 1) {
       KC_TRACE(10, ("__kmp_reserve_threads: T#%d thread limit reduced "
@@ -3959,7 +3959,7 @@ int __kmp_register_root(int initial_thread) {
   /* Adjust blocktime to zero if necessary            */
   /* Middle initialization might not have occurred yet */
   if (!__kmp_env_blocktime && (__kmp_avail_proc > 0)) {
-    if (__kmp_nth > __kmp_avail_proc) {
+    if (__kmp_nth > __kmp_avail_proc + KMP_DOMAIN_EXTRA_PROCS()) {
       __kmp_zero_bt = TRUE;
     }
   }
@@ -4584,7 +4584,7 @@ kmp_info_t *__kmp_allocate_thread(kmp_root_t *root, kmp_team_t *team,
     /* Adjust blocktime back to zero if necessary */
     /* Middle initialization might not have occurred yet */
     if (!__kmp_env_blocktime && (__kmp_avail_proc > 0)) {
-      if (__kmp_nth > __kmp_avail_proc) {
+      if (__kmp_nth > __kmp_avail_proc + KMP_DOMAIN_EXTRA_PROCS()) {
         __kmp_zero_bt = TRUE;
       }
     }
@@ -4811,7 +4811,7 @@ kmp_info_t *__kmp_allocate_thread(kmp_root_t *root, kmp_team_t *team,
   /* Adjust blocktime back to zero if necessary       */
   /* Middle initialization might not have occurred yet */
   if (!__kmp_env_blocktime && (__kmp_avail_proc > 0)) {
-    if (__kmp_nth > __kmp_avail_proc) {
+    if (__kmp_nth > __kmp_avail_proc + KMP_DOMAIN_EXTRA_PROCS()) {
       __kmp_zero_bt = TRUE;
     }
   }
@@ -6134,7 +6134,7 @@ void __kmp_free_thread(kmp_info_t *this_th) {
   /* Middle initialization might never have occurred                */
   if (!__kmp_env_blocktime && (__kmp_avail_proc > 0)) {
     KMP_DEBUG_ASSERT(__kmp_avail_proc > 0);
-    if (__kmp_nth <= __kmp_avail_proc) {
+    if (__kmp_nth <= __kmp_avail_proc + KMP_DOMAIN_EXTRA_PROCS()) {
       __kmp_zero_bt = FALSE;
     }
   }
@@ -6393,7 +6393,7 @@ static void __kmp_reap_thread(kmp_info_t *thread, int is_root) {
   /* Middle initialization might never have occurred                */
   if (!__kmp_env_blocktime && (__kmp_avail_proc > 0)) {
     KMP_DEBUG_ASSERT(__kmp_avail_proc > 0);
-    if (__kmp_nth <= __kmp_avail_proc) {
+    if (__kmp_nth <= __kmp_avail_proc + KMP_DOMAIN_EXTRA_PROCS()) {
       __kmp_zero_bt = FALSE;
     }
   }
@@ -7687,7 +7687,7 @@ static void __kmp_do_middle_initialize(void) {
   /* Adjust blocktime to zero if necessary  now that __kmp_avail_proc is set */
   if (!__kmp_env_blocktime && (__kmp_avail_proc > 0)) {
     KMP_DEBUG_ASSERT(__kmp_avail_proc > 0);
-    if (__kmp_nth > __kmp_avail_proc) {
+    if (__kmp_nth > __kmp_avail_proc + KMP_DOMAIN_EXTRA_PROCS()) {
       __kmp_zero_bt = TRUE;
     }
   }

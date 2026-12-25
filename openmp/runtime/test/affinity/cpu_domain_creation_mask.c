@@ -47,7 +47,7 @@ static void region(void *arg) {
 
 static void *device_root(void *arg) {
   (void)arg;
-  CHECK(cpu_domain_enter(1, &domain_cpu, 1) == 0, "enter failed");
+  CHECK(cpu_domain_enter(1, &domain_cpu, 1, NULL) == 0, "enter failed");
   CHECK(cpu_domain_run(region, 0) == 0, "run failed");
   return 0;
 }

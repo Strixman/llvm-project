@@ -29,6 +29,7 @@
 
 #if defined(OMPTARGET_HOST_CPU_GROUPS)
 #include "CPUGroupISA.h"
+#include "CPUGroupPlatform.h"
 #include "CPUGroupRoot.h"
 #include <pthread.h>
 #endif
@@ -946,10 +947,10 @@ private:
     if (!Online)
       return Online.takeError();
     // Authorization is per CPU: libomp's start-up set, which does not depend
-    // on how this thread is bound.
+    // on how this thread is bound, or a CPU the platform admits.
     auto Allowed = [Table](int CPU) { return Table->cpu_allowed(CPU) == 1; };
-    cpugroups::CPUFacts Facts{std::move(*Possible), std::move(*Online),
-                              Allowed};
+    cpugroups::CPUFacts Facts{std::move(*Possible), std::move(*Online), Allowed,
+                              cpugroups::platformAdmittedCPUs()};
     auto GroupsOrErr = cpugroups::parseGroups(Value, Facts);
     if (!GroupsOrErr)
       return GroupsOrErr.takeError();
@@ -965,6 +966,7 @@ private:
     if (!HostOrErr)
       return HostOrErr.takeError();
     HostISA = *HostOrErr;
+    HostISA.PlatformExtensions = cpugroups::platformExtensions(Startup);
     if (HostISA.ImaExt0 & (1ULL << 2)) {
       auto VLenOrErr = cpugroups::riscvMinVLen(Startup);
       if (!VLenOrErr)
@@ -975,7 +977,13 @@ private:
       auto ISAOrErr = cpugroups::riscvProbe(Group.CPUs);
       if (!ISAOrErr)
         return ISAOrErr.takeError();
-      if (ISAOrErr->ImaExt0 & (1ULL << 2)) {
+      // The platform knows the vector length of CPUs it admits. A group of
+      // start-up CPUs only can be measured like the start-up set.
+      ISAOrErr->VLen = cpugroups::platformVectorBits(Group);
+      ISAOrErr->PlatformExtensions = cpugroups::platformExtensions(Group.CPUs);
+      bool AllStartup =
+          llvm::none_of(Group.Admitted, [](unsigned char A) { return A != 0; });
+      if (!ISAOrErr->VLen && AllStartup && (ISAOrErr->ImaExt0 & (1ULL << 2))) {
         auto VLenOrErr = cpugroups::riscvMinVLen(Group.CPUs);
         if (!VLenOrErr)
           return VLenOrErr.takeError();
@@ -992,16 +1000,26 @@ private:
 #endif
     for (size_t I = 0; I < CPUGroups.size(); ++I) {
       const CPUGroup &G = CPUGroups[I];
-      std::string CPUs;
-      for (int CPU : G.CPUs)
-        (CPUs.empty() ? CPUs : CPUs += ",") += std::to_string(CPU);
+      std::string CPUs, Admitted;
+      for (size_t C = 0; C < G.CPUs.size(); ++C) {
+        (CPUs.empty() ? CPUs : CPUs += ",") += std::to_string(G.CPUs[C]);
+        if (G.Admitted[C])
+          (Admitted.empty() ? Admitted : Admitted += ",") +=
+              std::to_string(G.CPUs[C]);
+      }
       ODBG(OLDT_Init) << "CPU group '" << G.Name << "': plugin device " << I
-                      << ", CPUs " << CPUs;
+                      << ", CPUs " << CPUs << ", admitted by platform "
+                      << cpugroups::platformName() << ": "
+                      << (Admitted.empty() ? "none" : Admitted);
 #if defined(__riscv) && defined(OMPTARGET_HOST_CPU_GROUPS)
       ODBG(OLDT_Init) << "CPU group '" << G.Name << "': IMA_EXT_0 "
                       << llvm::format_hex(GroupISA[I].ImaExt0, 18) << ", VLEN "
                       << (GroupISA[I].VLen ? std::to_string(*GroupISA[I].VLen)
                                            : std::string("unknown"))
+                      << ", from the platform: "
+                      << (GroupISA[I].PlatformExtensions.empty()
+                              ? "none"
+                              : llvm::join(GroupISA[I].PlatformExtensions, ","))
                       << "; start-up CPUs IMA_EXT_0 "
                       << llvm::format_hex(HostISA.ImaExt0, 18) << ", VLEN "
                       << (HostISA.VLen ? std::to_string(*HostISA.VLen)
@@ -1083,7 +1101,9 @@ cpugroups::RootOps GenELF64DeviceTy::rootOps() const {
   const kmp_cpu_domain_interface_t &T = *getCPUDomainInterface();
   cpugroups::RootOps Ops;
   Ops.Prepare = [&T] { return T.prepare(); };
-  Ops.Enter = T.enter;
+  Ops.Enter = [&T](int Num, const int *CPUs, int N, const unsigned char *A) {
+    return T.enter(Num, CPUs, N, A);
+  };
   Ops.Run = [&T](void (*Fn)(void *), void *Arg) { return T.run(Fn, Arg); };
   Ops.ThreadDeviceNum = [&T] { return T.thread_device_num(); };
   Ops.WaitTimeUs = [&T] { return T.wait_time_us(); };
@@ -1107,6 +1127,28 @@ cpugroups::RootOps GenELF64DeviceTy::rootOps() const {
           dlsym(RTLD_DEFAULT, "omp_get_initial_device")))
     Ops.InitialDevice = F;
   Ops.Debug = [](const std::string &Msg) { ODBG(OLDT_Init) << Msg; };
+  const CPUGroup &G = *Group;
+  Ops.PrepareRootThread = [&G]() -> std::string {
+    if (auto Err = cpugroups::platformPrepareRootThread(G))
+      return "CPU group '" + G.Name + "': " + toString(std::move(Err));
+    return "";
+  };
+#if defined(__riscv) && defined(OMPTARGET_HOST_CPU_GROUPS)
+  // A platform that knows the group's vector length is checked against the
+  // root, once it runs on the group's CPUs, before any region.
+  Ops.CheckRootThread = [&G]() -> std::string {
+    std::optional<unsigned> Expected = cpugroups::platformVectorBits(G);
+    if (!Expected)
+      return "";
+    unsigned Bits = cpugroups::riscvCurrentVLen();
+    if (!Bits)
+      return "CPU group '" + G.Name + "': vector state disabled on root";
+    if (Bits == *Expected)
+      return "";
+    return "CPU group '" + G.Name + "': measured VLEN " + std::to_string(Bits) +
+           ", expected " + std::to_string(*Expected);
+  };
+#endif
   return Ops;
 }
 

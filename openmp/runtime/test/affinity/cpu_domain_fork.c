@@ -27,7 +27,7 @@ static void region(void *arg) {
 
 static void *device_root(void *arg) {
   (void)arg;
-  if (cpu_domain_enter(1, &domain_cpu, 1) != 0 ||
+  if (cpu_domain_enter(1, &domain_cpu, 1, NULL) != 0 ||
       cpu_domain_run(region, 0) != 0)
     bad = 1;
   return 0;

@@ -22,7 +22,7 @@ enum kmp_cpu_domain_result {
   KMP_CPU_DOMAIN_BUSY = 3, // caller is not a fresh root / not a domain root
   KMP_CPU_DOMAIN_NO_MEMORY = 5 // allocation failed
 };
-#define KMP_CPU_DOMAIN_INTERFACE_VERSION 2
+#define KMP_CPU_DOMAIN_INTERFACE_VERSION 1
 typedef struct kmp_cpu_domain_interface {
   uint32_t version; // KMP_CPU_DOMAIN_INTERFACE_VERSION
   uint32_t size; // sizeof(kmp_cpu_domain_interface_t)
@@ -33,9 +33,11 @@ typedef struct kmp_cpu_domain_interface {
   // Helper threads remain lazy. BUSY on a domain thread.
   int (*prepare)(void);
   // Once, on a new root thread: checks the CPUs, binds the thread to them and
-  // makes it the root of a domain for OpenMP device device_num. All CPUs
-  // must be in the startup mask.
-  int (*enter)(int device_num, const int *cpus, int num_cpus);
+  // makes it the root of a domain for OpenMP device device_num. A CPU outside
+  // the mask the process started with is accepted only if admitted[i] is
+  // non-zero, i.e. a platform module admitted it; admitted may be null.
+  int (*enter)(int device_num, const int *cpus, int num_cpus,
+               const unsigned char *admitted);
   // On the domain root, once per target region: fresh initial-task state,
   // fn(arg) inside a taskgroup, fresh state again. BUSY if nested.
   int (*run)(void (*fn)(void *), void *arg);
@@ -47,7 +49,7 @@ typedef struct kmp_cpu_domain_interface {
   // The stack size for new OpenMP threads (OMP_STACKSIZE), in bytes.
   size_t (*stack_size)(void);
   // After prepare: 1 if cpu is in the CPU set the process started with (the
-  // set enter accepts), else 0. One snapshot, taken before
+  // set enter accepts without admission), else 0. One snapshot, taken before
   // libomp narrows or widens any mask, so a caller bound to one place still
   // gets the whole set.
   int (*cpu_allowed)(int cpu);

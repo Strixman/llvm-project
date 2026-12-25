@@ -60,7 +60,9 @@ enum class RootStep {
 /// CPU-domain table and libomptarget; RootQueueTest uses fakes.
 struct RootOps {
   std::function<int()> Prepare;
-  std::function<int(int DeviceNum, const int *CPUs, int N)> Enter;
+  std::function<int(int DeviceNum, const int *CPUs, int N,
+                    const unsigned char *Admitted)>
+      Enter;
   std::function<int(void (*Fn)(void *), void *Arg)> Run;
   std::function<int()> ThreadDeviceNum;
   std::function<int()> WaitTimeUs;
@@ -72,6 +74,12 @@ struct RootOps {
   std::function<const char *(int DeviceNum)> UidFromDevice;
   std::function<int()> NumDevices;
   std::function<int()> InitialDevice;
+  /// Runs first on the root, with every signal blocked. A non-empty result
+  /// fails the device with that message.
+  std::function<std::string()> PrepareRootThread;
+  /// Runs on the root right after it entered its CPUs (for example a vector
+  /// length check). A non-empty result fails the device.
+  std::function<std::string()> CheckRootThread;
   std::function<int(pthread_t *, const pthread_attr_t *, void *(*)(void *),
                     void *)>
       CreateThread = [](pthread_t *T, const pthread_attr_t *A,

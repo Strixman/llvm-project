@@ -46,6 +46,13 @@ target_link_libraries(omptarget PRIVATE LLVMOffloadStatic)
 target_compile_options(omptarget PRIVATE ${offload_compile_flags})
 target_link_options(omptarget PRIVATE ${offload_link_flags})
 
+# Downstream (SpacemiT K3): bind every symbol at load, so lazy binding (whose
+# resolver may save vector registers) never runs on a group root before it
+# unlocks itself onto A100 CPUs.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64$")
+  target_link_options(omptarget PRIVATE "LINKER:-z,now")
+endif()
+
 # libomptarget.so needs to be aware of where the plugins live as they
 # are now separated in the build directory.
 set_target_properties(omptarget PROPERTIES

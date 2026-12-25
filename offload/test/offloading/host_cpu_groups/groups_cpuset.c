@@ -6,7 +6,7 @@
 // one CPU (as under taskset), a group naming another CPU of the machine is
 // refused; a group naming the start-up CPU is accepted.
 
-// CHECK: refused: CPU [[CPU:[0-9]+]] of group 'other' is not in the CPU set this process started with
+// CHECK: refused: CPU [[CPU:[0-9]+]] of group 'other' is not in the CPU set this process started with, and no platform admits it
 // CHECK-NEXT: other: 0 devices
 // CHECK-NOT: error
 // CHECK: own: 1 devices

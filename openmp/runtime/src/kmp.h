@@ -1610,8 +1610,17 @@ static inline void __kmp_x86_pause(void) { _mm_pause(); }
 #define KMP_INIT_BACKOFF(time)                                                 \
   { (time) = __kmp_pause_init; }
 
+#if KMP_CPU_DOMAINS_SUPPORTED
+// CPUs used by CPU domains but outside the process start-up mask.
+extern int __kmp_cpu_domain_extra_procs;
+#define KMP_DOMAIN_EXTRA_PROCS() TCR_4(__kmp_cpu_domain_extra_procs)
+#else
+#define KMP_DOMAIN_EXTRA_PROCS() 0
+#endif
+
 #define KMP_OVERSUBSCRIBED                                                     \
-  (TCR_4(__kmp_nth) > (__kmp_avail_proc ? __kmp_avail_proc : __kmp_xproc))
+  (TCR_4(__kmp_nth) > (__kmp_avail_proc ? __kmp_avail_proc : __kmp_xproc) +    \
+                          KMP_DOMAIN_EXTRA_PROCS())
 
 #define KMP_TRY_YIELD                                                          \
   ((__kmp_use_yield == 1) || (__kmp_use_yield == 2 && (KMP_OVERSUBSCRIBED)))
@@ -3944,7 +3953,7 @@ extern void __kmp_cpu_domain_select_init_mask(struct kmp_cpu_domain *d,
 extern const kmp_affinity_t *__kmp_cpu_domain_places(struct kmp_cpu_domain *d);
 extern void __kmp_affinity_build_domain_places(kmp_affinity_t &places,
                                                kmp_affin_mask_t *mask,
-                                               int num_cpus);
+                                               int num_cpus, bool admitted);
 extern void __kmp_cpu_domain_get_places(struct kmp_cpu_domain *d, int *first,
                                         int *last);
 extern int __kmp_cpu_domain_num_procs(kmp_info_t *th);

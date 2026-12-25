@@ -22,7 +22,7 @@ constexpr uint64_t FD = 1ULL << 0, C = 1ULL << 1, V = 1ULL << 2,
                    Zba = 1ULL << 3, Zbkb = 1ULL << 8, Zfh = 1ULL << 27;
 
 RISCVCPUSetISA set(uint64_t Ext, std::optional<unsigned> VLen = std::nullopt) {
-  return {true, Ext, VLen};
+  return {true, Ext, VLen, {}};
 }
 
 TEST(RISCVExtensionNames, ImpliedNames) {
@@ -38,7 +38,8 @@ TEST(RISCVExtensionNames, ImpliedNames) {
   EXPECT_TRUE(riscvExtensionNames(set(Zba | Zbb | Zbs)).contains("b"));
   EXPECT_FALSE(riscvExtensionNames(set(Zba | Zbb)).contains("b"));
   // Without the base behaviour nothing is confirmed, not even I.
-  EXPECT_TRUE(riscvExtensionNames({false, FD, std::nullopt}).count("i") == 0);
+  EXPECT_TRUE(riscvExtensionNames({false, FD, std::nullopt, {}}).count("i") ==
+              0);
 }
 
 // Build a small ELF image with a file-scope Tag_RISCV_arch. Exercise the
@@ -126,6 +127,30 @@ TEST(RISCVAdmit, VectorLength) {
   EXPECT_EQ(riscvAdmit({{"v"}, 128}, "g", set(V), set(V)), "");
   EXPECT_EQ(riscvAdmit({{"v"}, 256}, "g", set(V), set(V, 256)),
             "image needs zvl256b, which CPUs of group 'g' lack");
+}
+
+TEST(RISCVAdmit, PlatformExtensions) {
+  // What only the platform knows counts like what the kernel reports, and is
+  // likewise needed from the group and from the CPUs that load the image.
+  RISCVCPUSetISA None = set(V), One = set(V), Both = set(V);
+  One.PlatformExtensions = {"xsmtvdot"};
+  Both.PlatformExtensions = {"xsmtvdot", "xsmtvdotii"};
+  RISCVImageNeeds Needs{{"v", "xsmtvdot"}, 128};
+  EXPECT_EQ(riscvAdmit(Needs, "a", Both, One), "");
+  EXPECT_EQ(riscvAdmit(Needs, "x", One, One), "");
+  EXPECT_EQ(riscvAdmit(Needs, "g", None, One),
+            "image needs xsmtvdot, which CPUs of group 'g' lack");
+  EXPECT_EQ(riscvAdmit(Needs, "a", Both, None),
+            "image needs xsmtvdot, which the host CPUs that load it lack");
+  Needs.Extensions = {"v", "xsmtvdotii"};
+  EXPECT_EQ(riscvAdmit(Needs, "a", Both, One),
+            "image needs xsmtvdotii, which the host CPUs that load it lack");
+  EXPECT_EQ(riscvAdmit(Needs, "x", One, One),
+            "image needs xsmtvdotii, which CPUs of group 'x' lack");
+  EXPECT_EQ(riscvGroupCoversHost("a", Both, One), "");
+  EXPECT_EQ(riscvGroupCoversHost("g", None, One),
+            "CPUs of group 'g' lack xsmtvdot, which the host CPUs report; "
+            "libraries loaded on the host may already use it");
 }
 
 TEST(RISCVAdmit, EmbeddedVectorFloors) {

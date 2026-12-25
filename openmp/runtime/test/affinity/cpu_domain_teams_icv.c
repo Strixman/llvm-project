@@ -44,7 +44,7 @@ static void expect(int dev, int t, int l, const char *when) {
 }
 
 static void *device1(void *restart) {
-  CHECK(cpu_domain_enter(1, &cpu, 1) == 0, "enter 1");
+  CHECK(cpu_domain_enter(1, &cpu, 1, NULL) == 0, "enter 1");
   expect(1, want[2], want[3], "at entry");
   if (restart)
     return NULL;
@@ -59,7 +59,7 @@ static void *device1(void *restart) {
   return NULL;
 }
 static void *device2(void *unused) {
-  CHECK(cpu_domain_enter(2, &cpu, 1) == 0, "enter 2");
+  CHECK(cpu_domain_enter(2, &cpu, 1, NULL) == 0, "enter 2");
   expect(2, want[4], want[5], "beside device 1");
   return NULL;
 }

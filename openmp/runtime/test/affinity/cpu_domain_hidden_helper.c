@@ -72,7 +72,7 @@ static int hidden_task(void) {
 
 static void *device_root(void *arg) {
   // No prepare call yet: entering still works.
-  CHECK(cpu_domain_enter(1, &domain_cpu, 1) == 0, "enter failed");
+  CHECK(cpu_domain_enter(1, &domain_cpu, 1, NULL) == 0, "enter failed");
   int self = __kmpc_global_thread_num(NULL);
   CHECK(hidden_task() == self, "domain thread started hidden helpers");
   CHECK(cpu_domain_prepare() == 3, "prepare accepted on domain thread");

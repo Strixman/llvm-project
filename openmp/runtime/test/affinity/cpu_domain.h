@@ -18,8 +18,9 @@ __kmpc_get_cpu_domain_interface(uint32_t version);
 
 static inline int cpu_domain_prepare(void) { return DOMAIN_API->prepare(); }
 static inline int cpu_domain_enter(int device_num, const int *cpus,
-                                   int num_cpus) {
-  return DOMAIN_API->enter(device_num, cpus, num_cpus);
+                                   int num_cpus,
+                                   const unsigned char *admitted) {
+  return DOMAIN_API->enter(device_num, cpus, num_cpus, admitted);
 }
 static inline int cpu_domain_run(void (*fn)(void *), void *arg) {
   return DOMAIN_API->run(fn, arg);

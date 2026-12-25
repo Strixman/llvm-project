@@ -49,6 +49,7 @@ struct kmp_cpu_domain {
   // pooled workers; a later root entering with the same CPUs reuses it.
   // Guarded by __kmp_forkjoin_lock.
   bool live;
+  bool platform_admitted; // A mask alone cannot certify class identity.
   kmp_cpu_domain *next;
 };
 
@@ -56,6 +57,10 @@ struct kmp_cpu_domain {
 // domain work when no domain is in use. Written under __kmp_forkjoin_lock,
 // read with TCR_4.
 int __kmp_cpu_domains_active = FALSE;
+// Distinct domain CPUs outside the process start-up mask; they add to the
+// processors counted for oversubscription.
+int __kmp_cpu_domain_extra_procs = 0;
+static kmp_affin_mask_t *__kmp_cpu_domain_extra_mask = nullptr;
 // All domains, for cleanup. Guarded by __kmp_forkjoin_lock.
 static kmp_cpu_domain *__kmp_cpu_domain_list = nullptr;
 // Reserve before registering a root. A nonnegative count includes calls
@@ -195,6 +200,8 @@ int __kmp_cpu_domain_partition(kmp_info_t *th, int *nums, kmp_int64 *nums64) {
   }
 }
 
+// Place masks were checked at entry and can include admitted CPUs outside
+// the host topology. Filtering these through the host mask would hide them.
 int __kmp_cpu_domain_place_procs(kmp_info_t *th, int place, int *ids,
                                  int capacity) {
   const kmp_affinity_t &places = th->th.th_domain->places;
@@ -254,6 +261,8 @@ void __kmp_cpu_domain_atfork_child(void) {
   // parent's domain objects are not freed, like the rest of the parent's
   // runtime state after fork.
   __kmp_cpu_domains_active = FALSE;
+  __kmp_cpu_domain_extra_procs = 0;
+  __kmp_cpu_domain_extra_mask = nullptr;
   __kmp_cpu_domain_list = nullptr;
   domain_users.store(0);
   __kmp_cpu_domain_initial_mask = nullptr;
@@ -263,6 +272,7 @@ void __kmp_cpu_domain_cleanup(void) {
   kmp_cpu_domain *d = __kmp_cpu_domain_list;
   __kmp_cpu_domain_list = nullptr;
   __kmp_cpu_domains_active = FALSE;
+  __kmp_cpu_domain_extra_procs = 0;
   if (__kmp_cpu_domain_initial_mask) {
     KMP_CPU_FREE(__kmp_cpu_domain_initial_mask);
     __kmp_cpu_domain_initial_mask = nullptr;
@@ -280,6 +290,10 @@ void __kmp_cpu_domain_cleanup(void) {
     KMP_INTERNAL_FREE(d->nested_nth.nth);
     __kmp_free(d);
     d = next;
+  }
+  if (__kmp_cpu_domain_extra_mask) {
+    KMP_CPU_FREE(__kmp_cpu_domain_extra_mask);
+    __kmp_cpu_domain_extra_mask = nullptr;
   }
 }
 
@@ -318,8 +332,8 @@ static int __kmp_cpu_domain_prepare(void) {
   return KMP_CPU_DOMAIN_OK;
 }
 
-static int __kmp_cpu_domain_enter(int device_num, const int *cpus,
-                                  int num_cpus) {
+static int __kmp_cpu_domain_enter(int device_num, const int *cpus, int num_cpus,
+                                  const unsigned char *admitted) {
   if (device_num < 0 || cpus == nullptr || num_cpus <= 0)
     return KMP_CPU_DOMAIN_INVALID;
 
@@ -352,12 +366,19 @@ static int __kmp_cpu_domain_enter(int device_num, const int *cpus,
   KMP_CPU_ALLOC(mask);
   KMP_CPU_ZERO(mask);
   int distinct = 0;
+  bool platform_admitted = false;
   for (int i = 0; i < num_cpus; ++i) {
+    // A CPU outside the mask the process started with is used only if a
+    // platform module admitted that CPU: libomp never widens a job's
+    // allocation on its own.
     if (cpus[i] < 0 || cpus[i] >= max_cpu ||
-        !__kmp_cpu_domain_cpu_in_job(cpus[i])) {
+        (!__kmp_cpu_domain_cpu_in_job(cpus[i]) &&
+         !(admitted != nullptr && admitted[i] != 0))) {
       KMP_CPU_FREE(mask);
       return KMP_CPU_DOMAIN_INVALID;
     }
+    if (admitted && admitted[i])
+      platform_admitted = true;
     if (!KMP_CPU_ISSET(cpus[i], mask)) {
       KMP_CPU_SET(cpus[i], mask);
       ++distinct;
@@ -394,7 +415,9 @@ static int __kmp_cpu_domain_enter(int device_num, const int *cpus,
   int *old_list = nullptr;
 
   __kmp_acquire_bootstrap_lock(&__kmp_forkjoin_lock);
-  // One live root per device. An idle pool can serve the same CPU set.
+  // One live root per device. A platform admission is not a class
+  // identity. Require teardown before replacing such a root, even if the
+  // requested CPUs match a parked pool. Check before changing affinity.
   kmp_cpu_domain *d = nullptr;
   bool busy = false;
   for (kmp_cpu_domain *r = __kmp_cpu_domain_list; r; r = r->next) {
@@ -404,6 +427,10 @@ static int __kmp_cpu_domain_enter(int device_num, const int *cpus,
     }
     if (!r->mask->is_equal(mask))
       continue;
+    if (r->platform_admitted || platform_admitted) {
+      busy = true;
+      break;
+    }
     if (!r->live && !d)
       d = r;
   }
@@ -423,7 +450,27 @@ static int __kmp_cpu_domain_enter(int device_num, const int *cpus,
     mask = nullptr;
     KMP_CPU_ALLOC(d->root_mask);
     d->num_cpus = distinct;
-    __kmp_affinity_build_domain_places(d->places, d->mask, distinct);
+    d->platform_admitted = platform_admitted;
+    __kmp_affinity_build_domain_places(d->places, d->mask, distinct,
+                                       platform_admitted);
+    if (__kmp_cpu_domain_extra_mask == nullptr) {
+      KMP_CPU_ALLOC(__kmp_cpu_domain_extra_mask);
+      KMP_CPU_ZERO(__kmp_cpu_domain_extra_mask);
+    }
+    int c;
+    KMP_CPU_SET_ITERATE(c, d->mask) {
+      if (KMP_CPU_ISSET(c, d->mask) &&
+          !KMP_CPU_ISSET(c, __kmp_affin_fullMask) &&
+          !KMP_CPU_ISSET(c, __kmp_cpu_domain_extra_mask)) {
+        KMP_CPU_SET(c, __kmp_cpu_domain_extra_mask);
+        TCW_4(__kmp_cpu_domain_extra_procs, __kmp_cpu_domain_extra_procs + 1);
+      }
+    }
+    // This thread registered as a root before its CPUs counted. Undo it if that
+    // alone made the process look oversubscribed.
+    if (!__kmp_env_blocktime && __kmp_avail_proc > 0 &&
+        __kmp_nth <= __kmp_avail_proc + KMP_DOMAIN_EXTRA_PROCS())
+      __kmp_zero_bt = FALSE;
     d->next = __kmp_cpu_domain_list;
     __kmp_cpu_domain_list = d;
   }
@@ -525,7 +572,8 @@ static int __kmp_cpu_domain_cpu_allowed(int cpu) {
 
 static int __kmp_cpu_domain_prepare(void) { return KMP_CPU_DOMAIN_UNSUPPORTED; }
 
-static int __kmp_cpu_domain_enter(int, const int *, int) {
+static int __kmp_cpu_domain_enter(int, const int *, int,
+                                  const unsigned char *) {
   return KMP_CPU_DOMAIN_UNSUPPORTED;
 }
 
