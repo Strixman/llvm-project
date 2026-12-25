@@ -753,6 +753,7 @@ variables is defined below.
 > - `LIBOMPTARGET_MEMORY_MANAGER_THRESHOLD=<Num>`
 > - `LIBOMPTARGET_INFO=<Num>`
 > - `LIBOMPTARGET_HOST_CPU_GROUPS=<Name>:<CPU list>[;<Name>:<CPU list>]...`
+> - `LIBOMPTARGET_HOST_ZERO_COPY=[TRUE/FALSE] (default FALSE)`
 > - `LIBOMPTARGET_HEAP_SIZE=<Num>`
 > - `LIBOMPTARGET_STACK_SIZE=<Num>`
 > - `LIBOMPTARGET_MAP_FORCE_ATOMIC=[TRUE/FALSE] (default TRUE)`
@@ -1116,6 +1117,12 @@ cost several times more to start. To avoid that, leave the launching thread's
 CPU out of the groups and limit the host's own team, for example with
 `OMP_NUM_THREADS`, or set `KMP_BLOCKTIME`, for example to `200ms`.
 
+By default the threads of a team may run on any CPU of the group, and two of them
+can share one while another is idle. Set `OMP_PROC_BIND=true` to give each thread
+a core of its own. Without `OMP_PLACES` a place is a core; use
+`OMP_PLACES=threads` if a team has more threads than the group has cores. Both
+variables also apply to the host's threads.
+
 A target construct reached from inside a group's region (through host code it
 calls) is refused before any data is mapped, and the program stops with a
 message. The root's stack size follows `OMP_STACKSIZE`.
@@ -1144,10 +1151,11 @@ load it lack`). A refused image's constructors never run.
 on the ordinary host device. With `#pragma omp requires unified_shared_memory`
 in every translation unit that offloads, mapped data uses host addresses and no
 payload is copied; `close` maps, private copies and reductions may still copy.
+`LIBOMPTARGET_HOST_ZERO_COPY` avoids the copies without a change to the program.
 The memory of a group, from `omp_target_alloc()` or for mapped data, is aligned
 to 128 bytes for cores with long vectors.
 Group devices report host storage accessible through
-`omp_target_is_accessible()`. This does not enable automatic zero-copy.
+`omp_target_is_accessible()`.
 Queued copies execute on the group CPUs. First touch can help locality,
 subject to the operating system's policy and allocator reuse.
 
@@ -1164,6 +1172,21 @@ root's start (with its stack size and wait
 time) and stop, and on RISC-V the extensions and vector length found for each
 group and for the start-up CPUs, and the extensions assumed for the whole
 machine.
+
+#### LIBOMPTARGET_HOST_ZERO_COPY
+
+With `LIBOMPTARGET_HOST_ZERO_COPY=true`, the devices of the host plugin, among
+them CPU groups, use mapped data where it is instead of a copy. OpenMP allows
+this: a mapped variable may share its storage with the original. Mappings are
+still recorded, so that `present`, `omp_target_is_present()` and reference counts
+work as usual. Other devices are not affected.
+
+A program must not rely on the two copies being different. It may not, for
+example, change a variable on the host while a region uses it, or expect that
+`map(to:)` keeps changes made in a region from the original. `declare target`
+variables, `map(close, ...)`, private copies and memory associated with
+`omp_target_associate_ptr()` keep a storage of their own. A mapped pointer to
+such memory keeps the value it has on the host.
 
 #### LIBOMPTARGET_STACK_SIZE
 

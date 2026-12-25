@@ -406,6 +406,10 @@ static int performPointerAttachment(DeviceTy &Device, AsyncInfoTy &AsyncInfo,
   constexpr int64_t VoidPtrSize = sizeof(void *);
   assert(HstPtrSize >= VoidPtrSize && "PointerSize is too small");
 
+  // A pointer mapped in place is the one of the host. Leave it alone.
+  if (TgtPtrAddr == HstPtrAddr)
+    return OFFLOAD_SUCCESS;
+
   void *TgtPteeBase =
       calculateTargetPointeeBase(HstPteeBase, HstPteeBegin, TgtPteeBegin);
 
@@ -2146,7 +2150,7 @@ static int processDataBefore(ident_t *Loc, int64_t DeviceId, void *HostPtr,
                             << HstPtrVal << " - ignored";
           continue;
         }
-        if (TPR.Flags.IsHostPointer) {
+        if (TPR.Flags.IsHostPointer || TgtPtrBegin == HstPtrBegin) {
           ODBG(ODT_Mapping)
               << "Unified memory is active, no need to map lambda captured"
                  "variable ("

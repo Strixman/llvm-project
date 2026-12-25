@@ -164,6 +164,12 @@ llvm::Error DeviceTy::init() {
                         lookupCallbackByName, /*documentation=*/nullptr);
   });
 
+  // Envar that lets devices of the host plugin use mapped data in place.
+  BoolEnvar OMPX_HostZeroCopy("LIBOMPTARGET_HOST_ZERO_COPY", false);
+  MapsInPlace =
+      OMPX_HostZeroCopy &&
+      getInfo<ol_device_type_t>(OL_DEVICE_INFO_TYPE) == OL_DEVICE_TYPE_HOST;
+
   // Envar that indicates whether mapped host buffers should be locked
   // automatically. The possible values are boolean (on/off) and a special:
   //   off:       Mapped host buffers are not locked.
@@ -659,6 +665,9 @@ int32_t DeviceTy::submitData(void *TgtPtrBegin, void *HstPtrBegin, int64_t Size,
                              AsyncInfoTy &AsyncInfo, HostDataToTargetTy *Entry,
                              MappingInfoTy::HDTTMapAccessorTy *HDTTMapPtr,
                              const ident_t *Loc, const char *Name) {
+  // Data mapped in place is where it belongs.
+  if (TgtPtrBegin == HstPtrBegin)
+    return OFFLOAD_SUCCESS;
   ol_queue_handle_t Queue = AsyncInfo.getQueue();
   if (!Queue)
     return OFFLOAD_FAIL;
@@ -719,6 +728,9 @@ int32_t DeviceTy::retrieveData(void *HstPtrBegin, void *TgtPtrBegin,
                                HostDataToTargetTy *Entry,
                                MappingInfoTy::HDTTMapAccessorTy *HDTTMapPtr,
                                const ident_t *Loc) {
+  // Data mapped in place is where it belongs.
+  if (TgtPtrBegin == HstPtrBegin)
+    return OFFLOAD_SUCCESS;
   ol_queue_handle_t Queue = AsyncInfo.getQueue();
   if (!Queue)
     return OFFLOAD_FAIL;

@@ -53,6 +53,15 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 - A child process no longer hangs at exit if its parent had used `target nowait`
   before `fork()`, and it can use `target nowait` itself.
 
+- A thread that loads or unloads a library with target regions no longer
+  deadlocks with one that executes its first target region on a host device.
+
+- `LIBOMPTARGET_HOST_ZERO_COPY=true` lets the devices of the host plugin use
+  mapped data in place instead of copying it.
+
+- On Linux systems whose core numbers restart in each cluster, cores of different
+  clusters are no longer taken for hardware threads of one core.
+
 ### Device Runtime
 
 - Changed the OpenMP DeviceRTL to use 'generic' IR. The

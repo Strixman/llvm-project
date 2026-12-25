@@ -297,7 +297,9 @@ TargetPointerResultTy MappingInfoTy::getTargetPointer(
     // If it is not contained and Size > 0, we should create a new entry for it.
     LR.TPR.Flags.IsNewEntry = true;
     uintptr_t TgtAllocBegin =
-        (uintptr_t)Device.allocData(TgtPadding + Size, HstPtrBegin);
+        Device.mapsInPlace() && !HasCloseModifier
+            ? (uintptr_t)HstPtrBegin - TgtPadding
+            : (uintptr_t)Device.allocData(TgtPadding + Size, HstPtrBegin);
     uintptr_t TgtPtrBegin = TgtAllocBegin + TgtPadding;
     // Release the mapping table lock only after the entry is locked by
     // attaching it to TPR.
@@ -549,7 +551,9 @@ int MappingInfoTy::deallocTgtPtrAndEntry(HostDataToTargetTy *Entry,
     return OFFLOAD_FAIL;
   }
 
-  int Ret = Device.deleteData((void *)Entry->TgtAllocBegin);
+  int Ret = OFFLOAD_SUCCESS;
+  if (Entry->TgtPtrBegin != Entry->HstPtrBegin) // not mapped in place
+    Ret = Device.deleteData((void *)Entry->TgtAllocBegin);
 
   // Notify the plugin about the unmapped memory.
   Ret |= Device.notifyDataUnmapped((void *)Entry->HstPtrBegin);

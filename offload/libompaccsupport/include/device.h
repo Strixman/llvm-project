@@ -324,6 +324,10 @@ struct DeviceTy {
   /// Ask the device whether the runtime should use auto zero-copy.
   bool useAutoZeroCopy();
 
+  /// Whether mapped data stays where it is, because this device works on the
+  /// memory of the host. The mapping table is kept as for any other device.
+  bool mapsInPlace() const { return MapsInPlace; }
+
   /// Ask the device whether the storage is accessible.
   bool isAccessiblePtr(const void *Ptr, size_t Size);
 
@@ -446,6 +450,9 @@ private:
 
   /// Flag to indicate pending images (true after construction).
   std::atomic<bool> HasPendingImages = true;
+
+  /// Indicate whether mapped data is used in place.
+  bool MapsInPlace = false;
 
   /// Indicate whether mapped host buffers should be locked automatically.
   bool LockMappedBuffers = false;
