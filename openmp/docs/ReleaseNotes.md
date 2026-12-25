@@ -21,6 +21,12 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 - `LIBOMPTARGET_INFO` and offloading error messages now report the full path to
   the source file instead of only the base filename
 
+- Hidden helper threads now stay alive when a sibling root thread exits, and
+  are stopped and joined only at runtime teardown; a hard pause and a later
+  restart reset their synchronization state. A signal that interrupts an idle
+  hidden helper no longer aborts the program ("Function sem_wait failed"): the
+  wait is retried, as are spurious wake-ups.
+
 ### Device Runtime
 
 - Changed the OpenMP DeviceRTL to use 'generic' IR. The

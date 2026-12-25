@@ -1712,6 +1712,8 @@ void __kmp_do_initialize_hidden_helper_threads() {
   KMP_ASSERT(0 && "Hidden helper task is not supported on Windows");
 }
 
+void __kmp_hidden_helper_threads_join() {}
+
 void __kmp_hidden_helper_threads_initz_wait() {
   KMP_ASSERT(0 && "Hidden helper task is not supported on Windows");
 }
