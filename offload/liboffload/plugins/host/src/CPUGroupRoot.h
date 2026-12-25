@@ -126,6 +126,10 @@ public:
   /// Spin is set, then asleep.
   void wait(uint64_t Sequence, bool Spin = true);
 
+  /// Whether the caller is a thread of any CPU group. It must not wait for a
+  /// root: the root may be running the caller's region.
+  bool onGroupThread() const { return Ops.ThreadDeviceNum() >= 0; }
+
   /// Close admission, finish what was accepted, and join the root. From a
   /// thread of any group it neither waits nor joins, and returns false.
   bool stop();

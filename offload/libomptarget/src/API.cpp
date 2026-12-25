@@ -339,6 +339,63 @@ EXTERN int omp_target_is_accessible(const void *Ptr, size_t Size,
   return DeviceOrErr->isAccessiblePtr(Ptr, Size);
 }
 
+/// Copy memory between any two devices. With TaskAsyncInfoWrapperTy the copy
+/// may still be in progress on return. The current task then completes with it.
+template <typename TargetAsyncInfoTy>
+static int targetMemcpy(void *Dst, const void *Src, size_t Length,
+                        size_t DstOffset, size_t SrcOffset, int DstDevice,
+                        int SrcDevice) {
+  int Rc = OFFLOAD_SUCCESS;
+  void *SrcAddr = (char *)const_cast<void *>(Src) + SrcOffset;
+  void *DstAddr = (char *)Dst + DstOffset;
+
+  if (isInitialDevice(SrcDevice) && isInitialDevice(DstDevice)) {
+    ODBG(ODT_Interface) << "copy from host to host";
+    const void *P = memcpy(DstAddr, SrcAddr, Length);
+    if (P == NULL)
+      Rc = OFFLOAD_FAIL;
+  } else if (isInitialDevice(SrcDevice)) {
+    ODBG(ODT_Interface) << "copy from host to device";
+    auto DstDeviceOrErr = PM->getDevice(DstDevice);
+    if (!DstDeviceOrErr)
+      FATAL_MESSAGE(DstDevice, "%s",
+                    toString(DstDeviceOrErr.takeError()).c_str());
+    TargetAsyncInfoTy TargetAsyncInfo(*DstDeviceOrErr);
+    AsyncInfoTy &AsyncInfo = TargetAsyncInfo;
+    Rc = DstDeviceOrErr->submitData(DstAddr, SrcAddr, Length, AsyncInfo);
+    if (Rc == OFFLOAD_SUCCESS)
+      Rc = AsyncInfo.synchronize();
+  } else if (isInitialDevice(DstDevice)) {
+    ODBG(ODT_Interface) << "copy from device to host";
+    auto SrcDeviceOrErr = PM->getDevice(SrcDevice);
+    if (!SrcDeviceOrErr)
+      FATAL_MESSAGE(SrcDevice, "%s",
+                    toString(SrcDeviceOrErr.takeError()).c_str());
+    TargetAsyncInfoTy TargetAsyncInfo(*SrcDeviceOrErr);
+    AsyncInfoTy &AsyncInfo = TargetAsyncInfo;
+    Rc = SrcDeviceOrErr->retrieveData(DstAddr, SrcAddr, Length, AsyncInfo);
+    if (Rc == OFFLOAD_SUCCESS)
+      Rc = AsyncInfo.synchronize();
+  } else {
+    ODBG(ODT_Interface) << "copy from device to device";
+    auto SrcDeviceOrErr = PM->getDevice(SrcDevice);
+    if (!SrcDeviceOrErr)
+      FATAL_MESSAGE(SrcDevice, "%s",
+                    toString(SrcDeviceOrErr.takeError()).c_str());
+    auto DstDeviceOrErr = PM->getDevice(DstDevice);
+    if (!DstDeviceOrErr)
+      FATAL_MESSAGE(DstDevice, "%s",
+                    toString(DstDeviceOrErr.takeError()).c_str());
+    TargetAsyncInfoTy TargetAsyncInfo(*SrcDeviceOrErr);
+    AsyncInfoTy &AsyncInfo = TargetAsyncInfo;
+    Rc = SrcDeviceOrErr->dataExchange(SrcAddr, *DstDeviceOrErr, DstAddr, Length,
+                                      AsyncInfo);
+    if (Rc == OFFLOAD_SUCCESS)
+      Rc = AsyncInfo.synchronize();
+  }
+  return Rc;
+}
+
 EXTERN int omp_target_memcpy(void *Dst, const void *Src, size_t Length,
                              size_t DstOffset, size_t SrcOffset, int DstDevice,
                              int SrcDevice) {
@@ -366,44 +423,15 @@ EXTERN int omp_target_memcpy(void *Dst, const void *Src, size_t Length,
   }
 
   int Rc = OFFLOAD_SUCCESS;
-  void *SrcAddr = (char *)const_cast<void *>(Src) + SrcOffset;
-  void *DstAddr = (char *)Dst + DstOffset;
-
-  if (isInitialDevice(SrcDevice) && isInitialDevice(DstDevice)) {
-    ODBG(ODT_Interface) << "copy from host to host";
-    const void *P = memcpy(DstAddr, SrcAddr, Length);
-    if (P == NULL)
-      Rc = OFFLOAD_FAIL;
-  } else if (isInitialDevice(SrcDevice)) {
-    ODBG(ODT_Interface) << "copy from host to device";
-    auto DstDeviceOrErr = PM->getDevice(DstDevice);
-    if (!DstDeviceOrErr)
-      FATAL_MESSAGE(DstDevice, "%s",
-                    toString(DstDeviceOrErr.takeError()).c_str());
-    AsyncInfoTy AsyncInfo(*DstDeviceOrErr);
-    Rc = DstDeviceOrErr->submitData(DstAddr, SrcAddr, Length, AsyncInfo);
-  } else if (isInitialDevice(DstDevice)) {
-    ODBG(ODT_Interface) << "copy from device to host";
-    auto SrcDeviceOrErr = PM->getDevice(SrcDevice);
-    if (!SrcDeviceOrErr)
-      FATAL_MESSAGE(SrcDevice, "%s",
-                    toString(SrcDeviceOrErr.takeError()).c_str());
-    AsyncInfoTy AsyncInfo(*SrcDeviceOrErr);
-    Rc = SrcDeviceOrErr->retrieveData(DstAddr, SrcAddr, Length, AsyncInfo);
-  } else {
-    ODBG(ODT_Interface) << "copy from device to device";
-    auto SrcDeviceOrErr = PM->getDevice(SrcDevice);
-    if (!SrcDeviceOrErr)
-      FATAL_MESSAGE(SrcDevice, "%s",
-                    toString(SrcDeviceOrErr.takeError()).c_str());
-    auto DstDeviceOrErr = PM->getDevice(DstDevice);
-    if (!DstDeviceOrErr)
-      FATAL_MESSAGE(DstDevice, "%s",
-                    toString(DstDeviceOrErr.takeError()).c_str());
-    AsyncInfoTy AsyncInfo(*SrcDeviceOrErr);
-    Rc = SrcDeviceOrErr->dataExchange(SrcAddr, *DstDeviceOrErr, DstAddr, Length,
-                                      AsyncInfo);
-  }
+  // A thread of a CPU group reaches the memory of its device and of the host.
+  // It has to wait anyway, so it does the copy.
+  int Here = llvm::offload::getCPUDomainDeviceNum();
+  if (Here >= 0 && (DstDevice == Here || isInitialDevice(DstDevice)) &&
+      (SrcDevice == Here || isInitialDevice(SrcDevice)))
+    memcpy((char *)Dst + DstOffset, (const char *)Src + SrcOffset, Length);
+  else
+    Rc = targetMemcpy<AsyncInfoTy>(Dst, Src, Length, DstOffset, SrcOffset,
+                                   DstDevice, SrcDevice);
 
   ODBG(ODT_Interface) << __func__ << " returns " << Rc;
   return Rc;
@@ -429,15 +457,22 @@ static int libomp_target_memcpy_async_task(int32_t Gtid, kmp_task_t *Task) {
   if (Args == nullptr)
     return OFFLOAD_FAIL;
 
-  // Call blocked version
   int Rc = OFFLOAD_SUCCESS;
   if (Args->IsRectMemcpy) {
+    // Call blocked version
     Rc = omp_target_memcpy_rect(
         Args->Dst, Args->Src, Args->ElementSize, Args->NumDims, Args->Volume,
         Args->DstOffsets, Args->SrcOffsets, Args->DstDimensions,
         Args->SrcDimensions, Args->DstDevice, Args->SrcDevice);
 
     ODBG(ODT_Interface) << " omp_target_memcpy_rect returns " << Rc;
+  } else if (Args->Length && __kmpc_omp_has_task_team(Gtid)) {
+    // This task completes once the copy does. No thread waits for it.
+    Rc = targetMemcpy<TaskAsyncInfoWrapperTy>(
+        Args->Dst, Args->Src, Args->Length, Args->DstOffset, Args->SrcOffset,
+        Args->DstDevice, Args->SrcDevice);
+
+    ODBG(ODT_Interface) << " asynchronous copy returns " << Rc;
   } else {
     Rc = omp_target_memcpy(Args->Dst, Args->Src, Args->Length, Args->DstOffset,
                            Args->SrcOffset, Args->DstDevice, Args->SrcDevice);

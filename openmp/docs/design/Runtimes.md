@@ -1144,10 +1144,19 @@ load it lack`). A refused image's constructors never run.
 on the ordinary host device. With `#pragma omp requires unified_shared_memory`
 in every translation unit that offloads, mapped data uses host addresses and no
 payload is copied; `close` maps, private copies and reductions may still copy.
+The memory of a group, from `omp_target_alloc()` or for mapped data, is aligned
+to 128 bytes for cores with long vectors.
 Group devices report host storage accessible through
 `omp_target_is_accessible()`. This does not enable automatic zero-copy.
 Queued copies execute on the group CPUs. First touch can help locality,
 subject to the operating system's policy and allocator reuse.
+
+**Copies inside a region.** The threads of a group can call `omp_target_memcpy`,
+`omp_target_memset` and their `_async` forms. This is an extension: OpenMP leaves
+the effect of these routines in a target region unspecified. The devices can be
+the thread's own, the host and other groups. A blocking routine works on the
+calling thread. An asynchronous one without unfinished dependences starts at
+once instead of at the next task scheduling point.
 
 **Debugging.** In a build with `LIBOMPTARGET_ENABLE_DEBUG`,
 `LIBOMPTARGET_DEBUG` prints each group's CPUs, the device number, each

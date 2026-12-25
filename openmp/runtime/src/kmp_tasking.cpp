@@ -318,6 +318,17 @@ static kmp_int32 __kmp_push_task(kmp_int32 gtid, kmp_task_t *task) {
     __kmp_alloc_task_deque(thread, thread_data);
   }
 
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // In a CPU domain, a target task only starts to move data. The device may do
+  // that in the background, but not before the task ran, so do not leave it to
+  // the next task scheduling point. If the data is still moving afterwards, the
+  // task goes into the deque allocated above.
+  if (taskdata->td_flags.target && thread->th.th_domain &&
+      __kmp_task_is_allowed(gtid, __kmp_task_stealing_constraint, taskdata,
+                            thread->th.th_current_task))
+    return TASK_NOT_PUSHED;
+#endif
+
   int locked = 0;
   // Check if deque is full
   if (TCR_4(thread_data->td.td_deque_ntasks) >=

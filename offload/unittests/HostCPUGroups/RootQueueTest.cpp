@@ -671,6 +671,20 @@ TEST(RootQueue, RootSpinsForTheWaitTime) {
   }
 }
 
+TEST(RootQueue, OnGroupThread) {
+  Fake F;
+  TestRoot R(F.Group, "uid", F.ops());
+  static TestRoot *Root;
+  static bool Inside;
+  Root = &R;
+  Inside = false;
+  EXPECT_FALSE(R.onGroupThread());
+  EXPECT_EQ(R.launch([](void **) { Inside = Root->onGroupThread(); }, nullptr),
+            "");
+  EXPECT_TRUE(Inside);
+  EXPECT_TRUE(R.stop());
+}
+
 TEST(RootQueue, GroupThreadNeverJoins) {
   // Leaked on purpose: a root abandoned by a stop from a group thread keeps
   // its state, as at process exit. Its thread runs on after this test and

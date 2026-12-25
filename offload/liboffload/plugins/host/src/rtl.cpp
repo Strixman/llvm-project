@@ -415,6 +415,9 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     std::lock_guard<std::mutex> Guard(Info->Mutex);
     auto *Q = Async.getQueueAs<GroupRoot::Stream *>();
     assert(Q && "missing group stream");
+    // A region cannot hand anything to its root, which runs the region. All
+    // groups share one address space, so its threads can copy and fill.
+    MayInline |= !Image && Root->onGroupThread();
     // Serialize the idle check and the copy with other submissions to this
     // stream. Otherwise a later kernel could run before the copy finishes.
     if (MayInline && Root->complete(Q->Last.load(std::memory_order_acquire))) {
@@ -435,6 +438,18 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     return copy(TgtPtr, HstPtr, Size, AsyncInfoWrapper);
   }
 
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+  /// Copy to an aligned address, whatever malloc() returned: on CPUs with long
+  /// vectors, stores that cross cache lines are slower than such loads.
+  static void copyAligned(void *Dst, const void *Src, size_t Size) {
+    size_t Head =
+        std::min<size_t>(Size, -reinterpret_cast<uintptr_t>(Dst) % 64);
+    std::memcpy(Dst, Src, Head);
+    std::memcpy(static_cast<char *>(Dst) + Head,
+                static_cast<const char *>(Src) + Head, Size - Head);
+  }
+#endif
+
   Error copy(void *Dst, const void *Src, int64_t Size,
              AsyncInfoWrapperTy &Async) {
 #ifdef OMPTARGET_HOST_CPU_GROUPS
@@ -443,7 +458,7 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
     // are the first to touch new pages.
     if (Root && Async.hasQueue())
       return submit(
-          Async, [=] { std::memcpy(Dst, Src, Size); }, /*Image=*/0,
+          Async, [=] { copyAligned(Dst, Src, Size); }, /*Image=*/0,
           /*MayInline=*/Size < 4096);
 #endif
     std::memcpy(Dst, Src, Size);

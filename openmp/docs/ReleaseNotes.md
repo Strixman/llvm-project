@@ -42,6 +42,11 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 - A program that ends while `target nowait` regions are pending completes them
   before the offload runtime shuts down. Previously they could crash.
 
+- `omp_target_memcpy_async` no longer keeps a thread waiting for the device: its
+  task completes once the copy does, as that of a `target nowait` region.
+  `omp_target_memcpy` now returns an error if the device fails to copy after it
+  accepted the copy.
+
 - A program with `OMP_CANCELLATION=true` no longer hangs if a taskgroup is
   cancelled while the device still executes one of its `target nowait` regions.
 

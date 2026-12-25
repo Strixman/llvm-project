@@ -187,7 +187,7 @@ bool GroupRoot::finishesAtExit(uint64_t Sequence) const {
 bool GroupRoot::unloadImage(uint64_t Image) {
   if (inForkChild() || !SyncFailure.empty())
     return false;
-  bool CanWait = Ops.ThreadDeviceNum() < 0;
+  bool CanWait = !onGroupThread();
   pthread_mutex_lock(&Lock);
   auto It = Images.find(Image);
   if (It == Images.end() || It->second.Unloading) {
@@ -493,7 +493,7 @@ std::string GroupRoot::enqueue(Stream &Q, unique_function<void()> Execute,
   if (!SyncFailure.empty())
     return SyncFailure;
   CallerRef Ref(Callers);
-  bool FromGroup = Ops.ThreadDeviceNum() >= 0;
+  bool FromGroup = onGroupThread();
   pthread_mutex_lock(&Lock);
   ImageState *Pinned = nullptr;
   auto Unpin = [&] {
@@ -598,7 +598,7 @@ bool GroupRoot::stop() {
   if (!SyncFailure.empty())
     return true;
   // A worker exiting inside a region cannot wait for itself.
-  bool FromGroup = Ops.ThreadDeviceNum() >= 0;
+  bool FromGroup = onGroupThread();
   if (FromGroup)
     Abandoned = true;
   pthread_mutex_lock(&Lock);

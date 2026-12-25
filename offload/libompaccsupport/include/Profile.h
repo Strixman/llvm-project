@@ -77,7 +77,7 @@ public:
 /// Time spend in the current scope, assigned to the function name.
 #define TIMESCOPE() llvm::TimeTraceScope TimeScope(__PRETTY_FUNCTION__)
 
-// The macros below that take an IDENT build the detail string lazily: parsing
+// The macros below that take details build the string lazily: parsing
 // the source location and concatenating strings costs several allocations,
 // which is significant for short runtime entry points (e.g., a 'target data'
 // region with only 'use_device_addr'). llvm::TimeTraceScope invokes the detail
@@ -115,6 +115,7 @@ public:
 /// Time spend in the current scope, assigned to the function name and source
 /// with details
 #define TIMESCOPE_WITH_DETAILS(Details)                                        \
-  llvm::TimeTraceScope TimeScope(__FUNCTION__, Details)
+  llvm::TimeTraceScope TimeScope(__FUNCTION__,                                 \
+                                 [&]() -> std::string { return (Details); })
 
 #endif // OMPTARGET_SHARED_PROFILE_H
