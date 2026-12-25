@@ -14,6 +14,8 @@
 
 #if OMPD_SUPPORT
 
+#include <stddef.h>
+
 /**
  * Declaration of symbols to hold struct size and member offset information
  */
@@ -51,8 +53,7 @@ void ompd_init() {
      * Calculate member offsets for structs and unions
      */
 
-#define ompd_init_access(t, m)                                                 \
-  ompd_access__##t##__##m = (uint64_t) & (((t *)0)->m);
+#define ompd_init_access(t, m) ompd_access__##t##__##m = offsetof(t, m);
   OMPD_FOREACH_ACCESS(ompd_init_access)
 #undef ompd_init_access
 
