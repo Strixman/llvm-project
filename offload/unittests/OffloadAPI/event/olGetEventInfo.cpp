@@ -14,7 +14,7 @@
 #include <vector>
 
 using olGetEventInfoTest = OffloadEventTest;
-OFFLOAD_TESTS_INSTANTIATE_DEVICE_FIXTURE(olGetEventInfoTest);
+OFFLOAD_TESTS_INSTANTIATE_HOST_DEVICE_FIXTURE(olGetEventInfoTest);
 
 TEST_P(olGetEventInfoTest, SuccessQueue) {
   ol_queue_handle_t RetrievedQueue;
@@ -37,6 +37,11 @@ TEST_P(olGetEventInfoTest, SuccessIsComplete) {
 // for the event.
 TEST_P(olGetEventInfoTest, SuccessIsCompleteWithPendingWork) {
   SKIP_IF_FORCE_SYNC_OPS();
+  ol_device_type_t Type;
+  ASSERT_SUCCESS(
+      olGetDeviceInfo(Device, OL_DEVICE_INFO_TYPE, sizeof(Type), &Type));
+  if (Type == OL_DEVICE_TYPE_HOST)
+    GTEST_SKIP() << "queues of host devices run their work at once";
 
   ManuallyTriggeredTask Task;
   ASSERT_SUCCESS(Task.enqueue(Queue));
@@ -121,6 +126,16 @@ TEST_P(olGetEventInfoTest, ConcurrentQueries) {
     ASSERT_EQ(R.Queue, Queue);
     ASSERT_TRUE(R.Complete);
   }
+}
+
+// An event can outlive its queue, and can still be queried then.
+TEST_P(olGetEventInfoTest, CompletedEventOutlivesQueue) {
+  ASSERT_SUCCESS(olDestroyQueue(Queue));
+  Queue = nullptr;
+  bool Complete = false;
+  ASSERT_SUCCESS(olGetEventInfo(Event, OL_EVENT_INFO_IS_COMPLETE,
+                                sizeof(Complete), &Complete));
+  EXPECT_TRUE(Complete);
 }
 
 TEST_P(olGetEventInfoTest, InvalidNullHandle) {
