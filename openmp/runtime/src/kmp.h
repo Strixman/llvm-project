@@ -27,9 +27,11 @@
 #ifndef KMP_STATIC_STEAL_ENABLED
 #define KMP_STATIC_STEAL_ENABLED 1
 #endif
-#define KMP_WEIGHTED_ITERATIONS_SUPPORTED                                      \
-  (KMP_AFFINITY_SUPPORTED && KMP_STATIC_STEAL_ENABLED &&                       \
-   (KMP_ARCH_X86 || KMP_ARCH_X86_64))
+// Off: the initial shares of static_steal on hybrid CPUs can overlap or leave
+// gaps, so that iterations run twice or never. Their computation expects the
+// threads on each type of core to be numbered in a certain order, and it reads
+// the core types of threads that may still be binding themselves.
+#define KMP_WEIGHTED_ITERATIONS_SUPPORTED 0
 
 #define TASK_CURRENT_NOT_QUEUED 0
 #define TASK_CURRENT_QUEUED 1
