@@ -228,11 +228,10 @@ llvm::Error DeviceTy::init() {
   return llvm::Error::success();
 }
 
-ProgramTy &DeviceTy::addProgram(const void *Key, ProgramTy Program) {
+void DeviceTy::addProgram(const void *Key, std::unique_ptr<ProgramTy> Program) {
   auto &Slot = (*Programs.getExclusiveAccessor())[Key];
   assert(!Slot && "a program is already loaded for this library");
-  Slot = std::make_unique<ProgramTy>(std::move(Program));
-  return *Slot;
+  Slot = std::move(Program);
 }
 
 void DeviceTy::unloadProgram(

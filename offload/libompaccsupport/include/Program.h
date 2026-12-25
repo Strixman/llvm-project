@@ -20,6 +20,8 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBufferRef.h"
 
+#include <memory>
+
 class ProgramTy {
 public:
   ProgramTy() = default;
@@ -55,6 +57,11 @@ public:
   void *getIndirectCallTable() const { return IndirectCallTable; }
   void setIndirectCallTable(void *Table) { IndirectCallTable = Table; }
 
+  /// Keep \p Source, which this program refers to, as long as the program.
+  void setSource(std::shared_ptr<const void> Source) {
+    this->Source = std::move(Source);
+  }
+
 private:
   ProgramTy(ol_program_handle_t Handle, llvm::MemoryBufferRef IRImage)
       : Handle(Handle), IRImage(IRImage) {}
@@ -62,6 +69,7 @@ private:
   ol_program_handle_t Handle = nullptr;
   llvm::MemoryBufferRef IRImage;
   void *IndirectCallTable = nullptr;
+  std::shared_ptr<const void> Source;
 };
 
 #endif

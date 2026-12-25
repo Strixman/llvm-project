@@ -15,6 +15,7 @@
 
 #include "llvm/ADT/MapVector.h"
 
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -160,7 +161,7 @@ struct DeviceTy {
 
   /// Take ownership of \p Program, the program loaded for the library
   /// identified by \p Key. It is destroyed by unloadProgram or deinit.
-  ProgramTy &addProgram(const void *Key, ProgramTy Program);
+  void addProgram(const void *Key, std::unique_ptr<ProgramTy> Program);
 
   /// Destroy \p Program and release the device resources it owns. The
   /// program must not be used afterwards.
@@ -444,7 +445,7 @@ private:
   MappingInfoTy MappingInfo;
 
   /// Flag to indicate pending images (true after construction).
-  bool HasPendingImages = true;
+  std::atomic<bool> HasPendingImages = true;
 
   /// Indicate whether mapped host buffers should be locked automatically.
   bool LockMappedBuffers = false;

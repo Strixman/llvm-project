@@ -22,6 +22,8 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/StringSaver.h"
 #include <algorithm>
 #include <memory>
 #include <optional>
@@ -93,12 +95,8 @@ void PluginManager::deinit() {
 }
 
 bool PluginManager::initializeDevice(ol_device_handle_t DeviceHandle) {
-  if (DeviceIds.find(DeviceHandle) != DeviceIds.end()) {
-    auto ExclusiveDevicesAccessor = getExclusiveDevicesAccessor();
-    (*ExclusiveDevicesAccessor)[DeviceIds[DeviceHandle]]->setHasPendingImages(
-        true);
+  if (DeviceIds.find(DeviceHandle) != DeviceIds.end())
     return true;
-  }
 
   ol_platform_handle_t PlatformHandle;
   if (olGetDeviceInfo(DeviceHandle, OL_DEVICE_INFO_PLATFORM,
@@ -238,6 +236,7 @@ bool PluginManager::registerImageOnDevice(
     TranslationTable &TT = HostEntriesBeginToTransTable[Desc->HostEntriesBegin];
     TT.HostTable.EntriesBegin = Desc->HostEntriesBegin;
     TT.HostTable.EntriesEnd = Desc->HostEntriesEnd;
+    TT.Id = ++NumTranslationTables;
   }
 
   // Retrieve translation table for this library.
@@ -257,6 +256,9 @@ bool PluginManager::registerImageOnDevice(
   // Register the image for this target type and invalidate the table.
   TT.TargetsImages[UserId] = Img;
   TT.TargetsTable[UserId] = nullptr;
+  // Under the lock, so that a thread that loads images either finds this one or
+  // leaves the flag set.
+  (*getExclusiveDevicesAccessor())[UserId]->setHasPendingImages(true);
 
   UsedDevices.push_back(DeviceHandle);
   return true;
@@ -391,6 +393,32 @@ void PluginManager::unregisterLib(__tgt_bin_desc *Desc) {
   ODBG(ODT_Deinit) << "Done unregistering library!";
 }
 
+namespace {
+/// A copy of a device image and its entries. The library that contains them may
+/// be unloaded at any time while its image is loaded.
+struct ImageCopyTy {
+  llvm::BumpPtrAllocator Allocator;
+  llvm::SmallVector<llvm::offloading::EntryTy> Entries;
+  std::unique_ptr<llvm::MemoryBuffer> Buffer;
+  __tgt_device_image Image;
+
+  explicit ImageCopyTy(const __tgt_device_image &Img)
+      : Entries(Img.EntriesBegin, Img.EntriesEnd),
+        Buffer(llvm::MemoryBuffer::getMemBufferCopy(
+            llvm::StringRef(static_cast<const char *>(Img.ImageStart),
+                            utils::getPtrDiff(Img.ImageEnd, Img.ImageStart)))) {
+    llvm::StringSaver Saver(Allocator);
+    for (llvm::offloading::EntryTy &Entry : Entries)
+      if (Entry.SymbolName)
+        Entry.SymbolName = const_cast<char *>(
+            Saver.save(llvm::StringRef(Entry.SymbolName)).data());
+    Image = {const_cast<char *>(Buffer->getBufferStart()),
+             const_cast<char *>(Buffer->getBufferEnd()), Entries.begin(),
+             Entries.end()};
+  }
+};
+} // namespace
+
 /// Map global data and execute pending ctors
 int PluginManager::loadImagesOntoDevice(DeviceTy &Device) {
   /*
@@ -399,8 +427,11 @@ int PluginManager::loadImagesOntoDevice(DeviceTy &Device) {
   int32_t DeviceId = Device.DeviceID;
   int Rc = OFFLOAD_SUCCESS;
   {
-    std::lock_guard<decltype(TrlTblMtx)> LG(TrlTblMtx);
-    for (auto *HostEntriesBegin : HostEntriesBeginRegistrationOrder) {
+    std::lock_guard<std::mutex> LoadLock(LoadMtx);
+    std::unique_lock<std::mutex> TrlTblLock(TrlTblMtx);
+    // Start over after each image: the list may change while it is loaded.
+    for (size_t Next = 0; Next < HostEntriesBeginRegistrationOrder.size();) {
+      auto *HostEntriesBegin = HostEntriesBeginRegistrationOrder[Next++];
       TranslationTable *TransTable =
           &HostEntriesBeginToTransTable[HostEntriesBegin];
       ODBG(ODT_Init) << "Trans table " << TransTable->HostTable.EntriesBegin
@@ -410,6 +441,10 @@ int PluginManager::loadImagesOntoDevice(DeviceTy &Device) {
         // No host entry so no need to proceed
         continue;
       }
+
+      // The library is not registered for this device, or not yet.
+      if (TransTable->TargetsTable.size() <= size_t(DeviceId))
+        continue;
 
       if (TransTable->TargetsTable[DeviceId] != 0) {
         // Library entries have already been processed
@@ -426,23 +461,29 @@ int PluginManager::loadImagesOntoDevice(DeviceTy &Device) {
         break;
       }
 
-      // 2) Load the image onto the given device.
-      auto LoadedOrErr = Device.loadBinary(Img);
+      // 2) Load the image onto the given device, without the lock. The library
+      // may be unregistered meanwhile.
+      const uint64_t Id = TransTable->Id;
+      auto Copy = std::make_shared<ImageCopyTy>(*Img);
+      TrlTblLock.unlock();
+      auto LoadedOrErr = Device.loadBinary(&Copy->Image);
       if (llvm::Error Err = LoadedOrErr.takeError()) {
         REPORT() << "Failed to load image " << llvm::toString(std::move(Err));
+        TrlTblLock.lock();
         Rc = OFFLOAD_FAIL;
         break;
       }
-
-      // The device keeps the program until the library is unregistered.
-      ProgramTy &Program =
-          Device.addProgram(HostEntriesBegin, std::move(*LoadedOrErr));
+      auto NewProgram = std::make_unique<ProgramTy>(std::move(*LoadedOrErr));
+      ProgramTy &Program = *NewProgram;
+      if (!Program.getIRImage().getBufferSize())
+        Copy->Buffer.reset();
+      Program.setSource(Copy);
 
       // 3) Create the translation table.
-      llvm::SmallVector<llvm::offloading::EntryTy> &DeviceEntries =
-          TransTable->TargetsEntries[DeviceId];
-      for (llvm::offloading::EntryTy &Entry :
-           llvm::make_range(Img->EntriesBegin, Img->EntriesEnd)) {
+      llvm::SmallVector<llvm::offloading::EntryTy> DeviceEntries;
+      llvm::SmallVector<std::pair<void *, KernelLaunchInfoTy>> LaunchInfos;
+      llvm::SmallVector<std::pair<void *, llvm::offloading::EntryTy>> HostRefs;
+      for (llvm::offloading::EntryTy &Entry : Copy->Entries) {
         if (Entry.Kind != object::OffloadKind::OFK_OpenMP)
           continue;
 
@@ -465,11 +506,8 @@ int PluginManager::loadImagesOntoDevice(DeviceTy &Device) {
           if (!(Entry.Flags & OMP_DECLARE_TARGET_INDIRECT_VTABLE) &&
               !(Entry.Flags & OMP_DECLARE_TARGET_INDIRECT) &&
               ((getRequirements() & OMP_REQ_UNIFIED_SHARED_MEMORY) ||
-               (getRequirements() & OMPX_REQ_AUTO_ZERO_COPY))) {
-            if (Device.submitDataSync(DeviceEntry.Address, Entry.Address,
-                                      Entry.Size) != OFFLOAD_SUCCESS)
-              REPORT() << "Failed to write symbol for USM " << Entry.SymbolName;
-          }
+               (getRequirements() & OMPX_REQ_AUTO_ZERO_COPY)))
+            HostRefs.emplace_back(DeviceEntry.Address, Entry);
         } else if (Entry.Address) {
           auto AddrOrErr = Program.getKernelAddress(Entry.SymbolName);
           if (!AddrOrErr) {
@@ -537,7 +575,7 @@ int PluginManager::loadImagesOntoDevice(DeviceTy &Device) {
                     ? std::max<uint64_t>(Cfg.MinThreads, DefaultNumThreads)
                     : DefaultNumThreads;
 
-            Device.setKernelLaunchInfo(DeviceEntry.Address, LaunchInfo);
+            LaunchInfos.emplace_back(DeviceEntry.Address, LaunchInfo);
           }
         }
         ODBG(ODT_Mapping) << "Entry point " << Entry.Address << " maps to"
@@ -548,9 +586,34 @@ int PluginManager::loadImagesOntoDevice(DeviceTy &Device) {
         DeviceEntries.emplace_back(DeviceEntry);
       }
 
+      TrlTblLock.lock();
+      auto It = HostEntriesBeginToTransTable.find(HostEntriesBegin);
+      if (It == HostEntriesBeginToTransTable.end() || It->second.Id != Id) {
+        ODBG(ODT_Init) << "Library unregistered while its image was loaded";
+        TrlTblLock.unlock();
+        if (llvm::Error Err = Device.releaseProgram(Program))
+          REPORT() << "Failed to destroy program on device " << DeviceId << ": "
+                   << llvm::toString(std::move(Err));
+        TrlTblLock.lock();
+        Next = 0;
+        continue;
+      }
+
+      // The device keeps the program until the library is unregistered.
+      Device.addProgram(HostEntriesBegin, std::move(NewProgram));
+      for (auto &[Kernel, LaunchInfo] : LaunchInfos)
+        Device.setKernelLaunchInfo(Kernel, LaunchInfo);
+
+      // This reads memory of the library, which cannot go away under the lock.
+      for (auto &[Address, Entry] : HostRefs)
+        if (Device.submitDataSync(Address, Entry.Address, Entry.Size) !=
+            OFFLOAD_SUCCESS)
+          REPORT() << "Failed to write symbol for USM " << Entry.SymbolName;
+
       // Set the storage for the table and get a pointer to it.
-      __tgt_target_table DeviceTable{&DeviceEntries[0],
-                                     &DeviceEntries[0] + DeviceEntries.size()};
+      TransTable->TargetsEntries[DeviceId] = std::move(DeviceEntries);
+      auto &TableEntries = TransTable->TargetsEntries[DeviceId];
+      __tgt_target_table DeviceTable{TableEntries.begin(), TableEntries.end()};
       TransTable->DeviceTables[DeviceId] = DeviceTable;
       __tgt_target_table *TargetTable = TransTable->TargetsTable[DeviceId] =
           &TransTable->DeviceTables[DeviceId];
@@ -613,6 +676,7 @@ int PluginManager::loadImagesOntoDevice(DeviceTy &Device) {
                                     CurrHostEntry->Size))
           return OFFLOAD_FAIL;
       }
+      Next = 0;
     }
     Device.setHasPendingImages(false);
   }
