@@ -5892,6 +5892,13 @@ void __kmp_free_thread(kmp_info_t *this_th) {
 
   KMP_DEBUG_ASSERT(this_th);
 
+#if KMP_OS_UNIX
+  // th_reap_state covers tasking only. The join gather can still be
+  // unlocking the suspend mutex of a root about to be unregistered.
+  while (this_th->th.th_in_join_gather.load(std::memory_order_acquire))
+    KMP_YIELD(TRUE);
+#endif
+
 #if USE_FAST_MEMORY
   // Give blocks this thread freed for other threads back to their owners now,
   // while the owners exist: the thread pool outlives root threads.

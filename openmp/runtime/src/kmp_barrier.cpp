@@ -2349,6 +2349,12 @@ void __kmp_join_barrier(int gtid) {
     __kmp_itt_barrier_starting(gtid, itt_sync_obj);
 #endif /* USE_ITT_BUILD */
 
+#if KMP_OS_UNIX
+  // A worker can still be resuming the primary after publishing its
+  // arrival. Keep its parent alive until the wake-up is complete.
+  if (!KMP_MASTER_TID(tid))
+    this_thr->th.th_in_join_gather.store(true, std::memory_order_relaxed);
+#endif
   switch (__kmp_barrier_gather_pattern[bs_forkjoin_barrier]) {
   case bp_dist_bar: {
     __kmp_dist_barrier_gather(bs_forkjoin_barrier, this_thr, gtid, tid,
@@ -2375,6 +2381,11 @@ void __kmp_join_barrier(int gtid) {
                                 NULL USE_ITT_BUILD_ARG(itt_sync_obj));
   }
   }
+
+#if KMP_OS_UNIX
+  if (!KMP_MASTER_TID(tid))
+    this_thr->th.th_in_join_gather.store(false, std::memory_order_release);
+#endif
 
   /* From this point on, the team data structure may be deallocated at any time
      by the primary thread - it is unsafe to reference it in any of the worker
