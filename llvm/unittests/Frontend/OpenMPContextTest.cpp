@@ -69,6 +69,33 @@ TEST_F(OpenMPContextTest, ValidNesting) {
 #include "llvm/Frontend/OpenMP/OMPKinds.def"
 }
 
+TEST_F(OpenMPContextTest, RISCV) {
+  VariantMatchInfo CPU;
+  CPU.addTrait(TraitProperty::device_kind_cpu, "");
+  VariantMatchInfo TargetCPU;
+  TargetCPU.addTrait(TraitProperty::target_device_kind_cpu, "");
+  TargetCPU.addTrait(TraitProperty::target_device_kind_nohost, "");
+
+  for (Triple T : {Triple("riscv32-unknown-linux-gnu"),
+                   Triple("riscv64-unknown-linux-gnu")}) {
+    OMPContext Host(false, T, Triple(), -1);
+    OMPContext Device(true, T, Triple(), -1);
+    OMPContext Target(false, Triple("x86_64-unknown-linux-gnu"), T, 0);
+    EXPECT_TRUE(isVariantApplicableInContext(CPU, Host));
+    EXPECT_TRUE(isVariantApplicableInContext(CPU, Device));
+    EXPECT_TRUE(isVariantApplicableInContext(TargetCPU, Target));
+
+    VariantMatchInfo Arch;
+    Arch.addTrait(TraitProperty::device_arch_riscv64, "");
+    VariantMatchInfo TargetArch;
+    TargetArch.addTrait(TraitProperty::target_device_arch_riscv64, "");
+    EXPECT_EQ(T.isArch64Bit(), isVariantApplicableInContext(Arch, Host));
+    EXPECT_EQ(T.isArch64Bit(), isVariantApplicableInContext(Arch, Device));
+    EXPECT_EQ(T.isArch64Bit(),
+              isVariantApplicableInContext(TargetArch, Target));
+  }
+}
+
 TEST_F(OpenMPContextTest, ApplicabilityNonConstruct) {
   OMPContext HostLinux(false, Triple("x86_64-unknown-linux"), Triple(), -1);
   OMPContext DeviceLinux(true, Triple("x86_64-unknown-linux"), Triple(), -1);

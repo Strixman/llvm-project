@@ -59,6 +59,10 @@ static cl::opt<std::string>
               cl::init(sys::getDefaultTargetTriple()),
               cl::cat(OffloadWrapeprCategory));
 
+static cl::opt<std::string>
+    TargetABI("target-abi", cl::desc("Target ABI for the wrapper module"),
+              cl::cat(OffloadWrapeprCategory));
+
 static Error wrapImages(ArrayRef<ArrayRef<char>> BuffersToWrap) {
   if (BuffersToWrap.size() > 1 &&
       (Kind == llvm::object::OFK_Cuda || Kind == llvm::object::OFK_HIP))
@@ -68,6 +72,9 @@ static Error wrapImages(ArrayRef<ArrayRef<char>> BuffersToWrap) {
   LLVMContext Context;
   Module M("offload.wrapper.module", Context);
   M.setTargetTriple(llvm::Triple(TheTriple));
+  if (!TargetABI.empty())
+    M.addModuleFlag(Module::Error, "target-abi",
+                    MDString::get(Context, TargetABI));
 
   switch (Kind) {
   case llvm::object::OFK_OpenMP:

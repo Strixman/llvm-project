@@ -5,6 +5,7 @@
 
 // UNSUPPORTED: aarch64-unknown-linux-gnu
 // UNSUPPORTED: x86_64-unknown-linux-gnu
+// UNSUPPORTED: riscv64-unknown-linux-gnu
 // UNSUPPORTED: s390x-ibm-linux-gnu
 
 // Pooled memory is only returned to the pool, so a second free would go
