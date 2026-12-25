@@ -21,6 +21,9 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 - `LIBOMPTARGET_INFO` and offloading error messages now report the full path to
   the source file instead of only the base filename
 
+- A program with `OMP_CANCELLATION=true` no longer hangs if a taskgroup is
+  cancelled while the device still executes one of its `target nowait` regions.
+
 ### Device Runtime
 
 - Changed the OpenMP DeviceRTL to use 'generic' IR. The

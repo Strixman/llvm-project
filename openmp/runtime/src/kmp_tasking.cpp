@@ -1513,7 +1513,10 @@ __kmp_invoke_task(kmp_int32 gtid, kmp_task_t *task,
   // TODO: cancel tasks if the parallel region has also been cancelled
   // TODO: check if this sequence can be hoisted above __kmp_task_start
   // if cancellation has been enabled for this run ...
-  if (UNLIKELY(__kmp_omp_cancellation)) {
+  // A target task whose device operations are in progress has begun execution.
+  // It must be queried until they complete.
+  if (UNLIKELY(__kmp_omp_cancellation &&
+               taskdata->td_target_data.async_handle == NULL)) {
     thread = __kmp_threads[gtid];
     kmp_team_t *this_team = thread->th.th_team;
     kmp_taskgroup_t *taskgroup = taskdata->td_taskgroup;
