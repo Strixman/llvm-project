@@ -42,6 +42,9 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 - A program that ends while `target nowait` regions are pending completes them
   before the offload runtime shuts down. Previously they could crash.
 
+- A program with `OMP_CANCELLATION=true` no longer hangs if a taskgroup is
+  cancelled while the device still executes one of its `target nowait` regions.
+
 - A child process no longer hangs at exit if its parent had used `target nowait`
   before `fork()`, and it can use `target nowait` itself.
 
