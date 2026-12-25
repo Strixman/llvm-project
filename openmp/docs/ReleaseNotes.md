@@ -27,6 +27,11 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   hidden helper no longer aborts the program ("Function sem_wait failed"): the
   wait is retried, as are spurious wake-ups.
 
+- Task memory freed by another thread (a worker or a hidden helper) now goes
+  back to the thread that allocated it before that thread exits. Previously a
+  short-lived root thread could exit while such a free was still batched, and
+  the batch was later returned into freed memory.
+
 ### Device Runtime
 
 - Changed the OpenMP DeviceRTL to use 'generic' IR. The

@@ -2985,6 +2985,10 @@ typedef struct KMP_ALIGN_CACHE kmp_base_info {
   kmp_uint8 th_active_in_pool; // included in count of #active threads in pool
   int th_active; // ! sleeping; 32 bits for TCR/TCW
   std::atomic<kmp_uint32> th_used_in_team; // Flag indicating use in team
+  // Hidden helper tasks this thread allocated and that are not freed yet. A
+  // helper thread frees them into this thread's memory pools, so a root
+  // thread waits for zero before its memory goes away.
+  std::atomic<kmp_int32> th_hh_tasks_alive;
   // 0 = not used in team; 1 = used in team;
   // 2 = transitioning to not used in team; 3 = transitioning to used in team
   struct cons_header *th_cons; // used for consistency check
@@ -3707,6 +3711,7 @@ extern void *___kmp_fast_allocate(kmp_info_t *this_thr,
                                   size_t size KMP_SRC_LOC_DECL);
 extern void ___kmp_fast_free(kmp_info_t *this_thr, void *ptr KMP_SRC_LOC_DECL);
 extern void __kmp_free_fast_memory(kmp_info_t *this_thr);
+extern void __kmp_fast_free_flush(kmp_info_t *th);
 extern void __kmp_initialize_fast_memory(kmp_info_t *this_thr);
 #define __kmp_fast_allocate(this_thr, size)                                    \
   ___kmp_fast_allocate((this_thr), (size)KMP_SRC_LOC_CURR)
