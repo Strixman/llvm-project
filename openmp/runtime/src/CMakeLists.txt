@@ -18,6 +18,9 @@ else()
   set(LIBOMP_HEADERS_INTDIR ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
+# Share the private plugin ABI with the sibling offload build.
+configure_file(kmp_cpu_domain.h ${LIBOMP_HEADERS_INTDIR}/kmp_cpu_domain.h COPYONLY)
+
 # Configure omp.h, kmp_config.h and omp-tools.h if necessary
 configure_file(${LIBOMP_INC_DIR}/omp.h.var ${LIBOMP_HEADERS_INTDIR}/omp.h @ONLY)
 configure_file(${LIBOMP_INC_DIR}/ompx.h.var ${LIBOMP_HEADERS_INTDIR}/ompx.h @ONLY)
@@ -87,6 +90,7 @@ else()
     kmp_csupport.cpp
     kmp_debug.cpp
     kmp_device_env.cpp
+    kmp_cpu_domain.cpp
     kmp_itt.cpp
     kmp_invoke_microtask.cpp
     kmp_environment.cpp

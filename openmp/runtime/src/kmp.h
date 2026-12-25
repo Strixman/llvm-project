@@ -502,9 +502,13 @@ typedef struct kmp_nested_nthreads_t {
   int *nth;
   int size;
   int used;
+  bool shared; // Owned by the runtime or a domain, never by a team.
 } kmp_nested_nthreads_t;
 
 extern kmp_nested_nthreads_t __kmp_nested_nth;
+extern int
+__kmp_parse_nested_num_threads_list(const char *var, const char *env,
+                                    kmp_nested_nthreads_t *nth_array);
 
 /* -- fast reduction stuff ------------------------------------------------ */
 
@@ -2921,6 +2925,11 @@ typedef struct KMP_ALIGN_CACHE kmp_base_info {
   kmp_affinity_ids_t th_topology_ids; /* thread's current topology ids */
   kmp_affinity_attrs_t th_topology_attrs; /* thread's current topology attrs */
 #endif
+#if KMP_CPU_DOMAINS_SUPPORTED
+  /* CPU domain of this thread, or nullptr. Set when a worker is created, or
+     when a root enters a domain; a worker never changes domain. */
+  struct kmp_cpu_domain *th_domain;
+#endif
   omp_allocator_handle_t th_def_allocator; /* default allocator */
   /* The data set by the primary thread at reinit, then R/W by the worker */
   KMP_ALIGN_CACHE int
@@ -2990,12 +2999,12 @@ typedef struct KMP_ALIGN_CACHE kmp_base_info {
   kmp_uint8 th_active_in_pool; // included in count of #active threads in pool
   int th_active; // ! sleeping; 32 bits for TCR/TCW
   std::atomic<kmp_uint32> th_used_in_team; // Flag indicating use in team
+  // 0 = not used in team; 1 = used in team;
+  // 2 = transitioning to not used in team; 3 = transitioning to used in team
   // Hidden helper tasks this thread allocated and that are not freed yet. A
   // helper thread frees them into this thread's memory pools, so a root
   // thread waits for zero before its memory goes away.
   std::atomic<kmp_int32> th_hh_tasks_alive;
-  // 0 = not used in team; 1 = used in team;
-  // 2 = transitioning to not used in team; 3 = transitioning to used in team
   struct cons_header *th_cons; // used for consistency check
 #if KMP_USE_HIER_SCHED
   // used for hierarchical scheduling
@@ -3216,6 +3225,10 @@ typedef union KMP_ALIGN_CACHE kmp_global {
   char g_pad[KMP_PAD(kmp_base_global_t, CACHE_LINE)];
 } kmp_global_t;
 
+#if KMP_CPU_DOMAINS_SUPPORTED
+struct kmp_cpu_domain;
+#endif
+
 typedef struct kmp_base_root {
   // TODO: GEH - combine r_active with r_in_parallel then r_active ==
   // (r_in_parallel>= 0)
@@ -3234,6 +3247,9 @@ typedef struct kmp_base_root {
 #if KMP_AFFINITY_SUPPORTED
   int r_affinity_assigned;
 #endif // KMP_AFFINITY_SUPPORTED
+#if KMP_CPU_DOMAINS_SUPPORTED
+  struct kmp_cpu_domain *r_domain; /* CPU domain of this root, or nullptr */
+#endif
 } kmp_base_root_t;
 
 typedef union KMP_ALIGN_CACHE kmp_root {
@@ -3898,14 +3914,62 @@ static inline void __kmp_assign_root_init_mask() {
     r->r.r_affinity_assigned = TRUE;
   }
 }
+#if KMP_CPU_DOMAINS_SUPPORTED
+extern int __kmp_cpu_domains_active;
+
+// The calling thread if it runs in a CPU domain (a CPU-group device region),
+// otherwise nullptr. Costs one load when no domain exists.
+static inline kmp_info_t *__kmp_cpu_domain_thread() {
+  if (!TCR_4(__kmp_cpu_domains_active))
+    return nullptr;
+  int gtid = __kmp_get_gtid();
+  if (gtid < 0)
+    return nullptr;
+  kmp_info_t *th = __kmp_threads[gtid];
+  return th && th->th.th_domain ? th : nullptr;
+}
+
+extern void __kmp_cpu_domain_save_initial_mask(const kmp_affin_mask_t *mask);
+extern void __kmp_cpu_domain_retire(struct kmp_cpu_domain *d);
+extern bool __kmp_cpu_domain_begin_pause(void);
+extern void __kmp_cpu_domain_end_pause(void);
+// The device-scope teams ICV of the calling thread's CPU domain (0: nteams-var,
+// 1: teams-thread-limit-var), or nullptr on a host thread.
+extern int *__kmp_cpu_domain_teams_icv(int which);
+extern kmp_affin_mask_t *__kmp_cpu_domain_mask(struct kmp_cpu_domain *d);
+extern void __kmp_cpu_domain_select_init_mask(struct kmp_cpu_domain *d,
+                                              int gtid, int isa_root,
+                                              int *place,
+                                              kmp_affin_mask_t **mask);
+extern const kmp_affinity_t *__kmp_cpu_domain_places(struct kmp_cpu_domain *d);
+extern void __kmp_affinity_build_domain_places(kmp_affinity_t &places,
+                                               kmp_affin_mask_t *mask,
+                                               int num_cpus);
+extern void __kmp_cpu_domain_get_places(struct kmp_cpu_domain *d, int *first,
+                                        int *last);
+extern int __kmp_cpu_domain_num_procs(kmp_info_t *th);
+extern int __kmp_cpu_domain_device_num(kmp_info_t *th);
+extern int __kmp_cpu_domain_place_procs(kmp_info_t *th, int place, int *ids,
+                                        int capacity);
+extern int __kmp_cpu_domain_partition(kmp_info_t *th, int *nums,
+                                      kmp_int64 *nums64);
+extern void __kmp_cpu_domain_atfork_child(void);
+extern void __kmp_cpu_domain_cleanup(void);
+#endif
 static inline void __kmp_reset_root_init_mask(int gtid) {
   if (!KMP_AFFINITY_CAPABLE())
     return;
   kmp_info_t *th = __kmp_threads[gtid];
   kmp_root_t *r = th->th.th_root;
   if (r->r.r_uber_thread == th && r->r.r_affinity_assigned) {
-    __kmp_set_system_affinity(__kmp_affin_origMask, FALSE);
-    KMP_CPU_COPY(th->th.th_affin_mask, __kmp_affin_origMask);
+    kmp_affin_mask_t *mask = __kmp_affin_origMask;
+#if KMP_CPU_DOMAINS_SUPPORTED
+    // A domain root goes back to its domain, not to the process mask.
+    if (r->r.r_domain)
+      mask = __kmp_cpu_domain_mask(r->r.r_domain);
+#endif
+    __kmp_set_system_affinity(mask, FALSE);
+    KMP_CPU_COPY(th->th.th_affin_mask, mask);
     r->r.r_affinity_assigned = FALSE;
   }
 }
@@ -4426,6 +4490,11 @@ KMP_EXPORT void __kmpc_push_proc_bind(ident_t *loc, kmp_int32 global_tid,
 KMP_EXPORT void __kmpc_push_num_teams(ident_t *loc, kmp_int32 global_tid,
                                       kmp_int32 num_teams,
                                       kmp_int32 num_threads);
+
+#include "kmp_cpu_domain.h"
+KMP_EXPORT const kmp_cpu_domain_interface_t *
+__kmpc_get_cpu_domain_interface(uint32_t version);
+
 KMP_EXPORT void __kmpc_set_thread_limit(ident_t *loc, kmp_int32 global_tid,
                                         kmp_int32 thread_limit);
 /* Function for OpenMP 5.1 num_teams clause */

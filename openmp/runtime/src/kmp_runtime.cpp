@@ -104,6 +104,18 @@ void __kmp_resize_dist_barrier(kmp_team_t *team, int old_nthreads,
                                int new_nthreads);
 void __kmp_add_threads_to_team(kmp_team_t *team, int new_nthreads);
 
+#if KMP_CPU_DOMAINS_SUPPORTED
+// Pooled threads that 'root' can never reuse: those of another CPU domain.
+// Call with __kmp_forkjoin_lock held.
+static int __kmp_pooled_threads_of_other_domains(kmp_root_t *root) {
+  int n = 0;
+  for (kmp_info_t *t = CCAST(kmp_info_t *, __kmp_thread_pool); t;
+       t = CCAST(kmp_info_t *, t->th.th_next_pool))
+    n += t->th.th_domain != root->r.r_domain;
+  return n;
+}
+#endif
+
 static kmp_nested_nthreads_t *__kmp_override_nested_nth(kmp_info_t *thr,
                                                         int level) {
   kmp_nested_nthreads_t *new_nested_nth =
@@ -115,6 +127,7 @@ static kmp_nested_nthreads_t *__kmp_override_nested_nth(kmp_info_t *thr,
     new_nested_nth->nth[i] = 0;
   for (int i = level + 1, j = 1; i < new_size; ++i, ++j)
     new_nested_nth->nth[i] = thr->th.th_set_nested_nth[j];
+  new_nested_nth->shared = false;
   new_nested_nth->size = new_nested_nth->used = new_size;
   return new_nested_nth;
 }
@@ -913,11 +926,24 @@ static int __kmp_reserve_threads(kmp_root_t *root, kmp_team_t *parent_team,
   if (__kmp_enable_hidden_helper && !__kmp_starts_hidden_helper(root)) {
     capacity -= __kmp_hidden_helper_threads_num;
   }
-  if (__kmp_nth + new_nthreads -
+  // Pooled threads are reused before new ones are created, so they need no
+  // new slots. With CPU domains, pooled threads of other domains are never
+  // reused by this root and keep their slots. Try the cheap upper bound
+  // first; count exactly only when it does not fit.
+  int used_nth = __kmp_nth;
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (TCR_4(__kmp_cpu_domains_active)) {
+    int hot = root->r.r_active ? 1 : root->r.r_hot_team->t.t_nproc;
+    used_nth = __kmp_all_nth;
+    if (used_nth + new_nthreads - hot > capacity)
+      used_nth = __kmp_nth + __kmp_pooled_threads_of_other_domains(root);
+  }
+#endif
+  if (used_nth + new_nthreads -
           (root->r.r_active ? 1 : root->r.r_hot_team->t.t_nproc) >
       capacity) {
     // Expand the threads array.
-    int slotsRequired = __kmp_nth + new_nthreads -
+    int slotsRequired = used_nth + new_nthreads -
                         (root->r.r_active ? 1 : root->r.r_hot_team->t.t_nproc) -
                         capacity;
     int slotsAdded = __kmp_expand_threads(slotsRequired);
@@ -2250,7 +2276,8 @@ int __kmp_fork_call(ident_t *loc, int gtid,
 
     // Check if hot team has potentially outdated list, and if so, free it
     if (team->t.t_nested_nth &&
-        team->t.t_nested_nth != parent_team->t.t_nested_nth) {
+        team->t.t_nested_nth != parent_team->t.t_nested_nth &&
+        !team->t.t_nested_nth->shared) {
       KMP_INTERNAL_FREE(team->t.t_nested_nth->nth);
       KMP_INTERNAL_FREE(team->t.t_nested_nth);
       team->t.t_nested_nth = NULL;
@@ -2922,18 +2949,45 @@ int __kmp_get_max_active_levels(int gtid) {
   return thread->th.th_current_task->td_icvs.max_active_levels;
 }
 
-// nteams-var per-device ICV
+// nteams-var per-device ICV. On a CPU-domain thread the domain's own copy is
+// read and set; the host's value is never shared with a device.
 void __kmp_set_num_teams(int num_teams) {
-  if (num_teams > 0)
+  if (num_teams > 0) {
+#if KMP_CPU_DOMAINS_SUPPORTED
+    if (int *icv = __kmp_cpu_domain_teams_icv(0)) {
+      *icv = num_teams;
+      return;
+    }
+#endif
     __kmp_nteams = num_teams;
+  }
 }
-int __kmp_get_max_teams(void) { return __kmp_nteams; }
+int __kmp_get_max_teams(void) {
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (int *icv = __kmp_cpu_domain_teams_icv(0))
+    return *icv;
+#endif
+  return __kmp_nteams;
+}
 // teams-thread-limit-var per-device ICV
 void __kmp_set_teams_thread_limit(int limit) {
-  if (limit > 0)
+  if (limit > 0) {
+#if KMP_CPU_DOMAINS_SUPPORTED
+    if (int *icv = __kmp_cpu_domain_teams_icv(1)) {
+      *icv = limit;
+      return;
+    }
+#endif
     __kmp_teams_thread_limit = limit;
+  }
 }
-int __kmp_get_teams_thread_limit(void) { return __kmp_teams_thread_limit; }
+int __kmp_get_teams_thread_limit(void) {
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (int *icv = __kmp_cpu_domain_teams_icv(1))
+    return *icv;
+#endif
+  return __kmp_teams_thread_limit;
+}
 
 KMP_BUILD_ASSERT(sizeof(kmp_sched_t) == sizeof(int));
 KMP_BUILD_ASSERT(sizeof(enum sched_type) == sizeof(int));
@@ -3358,6 +3412,10 @@ static void __kmp_initialize_root(kmp_root_t *root) {
   root->r.r_blocktime = __kmp_dflt_blocktime;
 #if KMP_AFFINITY_SUPPORTED
   root->r.r_affinity_assigned = FALSE;
+#endif
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // Root structures are reused by later roots; a new root has no domain.
+  root->r.r_domain = nullptr;
 #endif
 
   /* setup the root team for this task */
@@ -3925,6 +3983,10 @@ int __kmp_register_root(int initial_thread) {
   /* setup new root thread structure */
   if (root->r.r_uber_thread) {
     root_thread = root->r.r_uber_thread;
+    KMP_DEBUG_ASSERT(root_thread->th.th_hh_tasks_alive == 0);
+#if KMP_CPU_DOMAINS_SUPPORTED
+    root_thread->th.th_domain = nullptr;
+#endif
   } else {
     root_thread = (kmp_info_t *)__kmp_allocate(sizeof(kmp_info_t));
     if (__kmp_storage_map) {
@@ -4178,6 +4240,13 @@ static int __kmp_reset_root(int gtid, kmp_root_t *root) {
   root->r.r_uber_thread = NULL;
   /* mark root as no longer in use */
   root->r.r_begin = FALSE;
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // Return the claim only after the workers and root have been detached.
+  if (root->r.r_domain) {
+    __kmp_cpu_domain_retire(root->r.r_domain);
+    root->r.r_domain = nullptr;
+  }
+#endif
 
   return n;
 }
@@ -4459,9 +4528,25 @@ kmp_info_t *__kmp_allocate_thread(kmp_root_t *root, kmp_team_t *team,
   /* first, try to get one from the thread pool unless allocating thread is
    * the main hidden helper thread. The hidden helper team should always
    * allocate new OS threads. */
+  new_thr = nullptr;
+  kmp_info_t *prev_thr = nullptr;
   if (__kmp_thread_pool && !KMP_HIDDEN_HELPER_TEAM(team)) {
     new_thr = CCAST(kmp_info_t *, __kmp_thread_pool);
-    __kmp_thread_pool = (volatile kmp_info_t *)new_thr->th.th_next_pool;
+#if KMP_CPU_DOMAINS_SUPPORTED
+    // A pooled thread only serves roots of its own CPU domain (or no domain).
+    if (TCR_4(__kmp_cpu_domains_active)) {
+      while (new_thr && new_thr->th.th_domain != root->r.r_domain) {
+        prev_thr = new_thr;
+        new_thr = CCAST(kmp_info_t *, new_thr->th.th_next_pool);
+      }
+    }
+#endif
+  }
+  if (new_thr) {
+    if (prev_thr)
+      prev_thr->th.th_next_pool = new_thr->th.th_next_pool;
+    else
+      __kmp_thread_pool = (volatile kmp_info_t *)new_thr->th.th_next_pool;
     if (new_thr == __kmp_thread_pool_insert_pt) {
       __kmp_thread_pool_insert_pt = NULL;
     }
@@ -4522,7 +4607,15 @@ kmp_info_t *__kmp_allocate_thread(kmp_root_t *root, kmp_team_t *team,
   }
 
   /* no, well fork a new one */
+  // The pool holds no thread this root could reuse. Without CPU domains
+  // that means it is empty.
+#if KMP_CPU_DOMAINS_SUPPORTED
+  KMP_DEBUG_ASSERT(KMP_HIDDEN_HELPER_TEAM(team) ||
+                   __kmp_nth + __kmp_pooled_threads_of_other_domains(root) ==
+                       __kmp_all_nth);
+#else
   KMP_ASSERT(KMP_HIDDEN_HELPER_TEAM(team) || __kmp_nth == __kmp_all_nth);
+#endif
   KMP_ASSERT(__kmp_all_nth < __kmp_threads_capacity);
 
 #if KMP_USE_MONITOR
@@ -4640,6 +4733,10 @@ kmp_info_t *__kmp_allocate_thread(kmp_root_t *root, kmp_team_t *team,
 
   /* setup the thread structures */
   __kmp_initialize_info(new_thr, team, new_tid, new_gtid);
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // A new worker belongs to the CPU domain of the root that creates it.
+  new_thr->th.th_domain = root->r.r_domain;
+#endif
 
 #if USE_FAST_MEMORY
   __kmp_initialize_fast_memory(new_thr);
@@ -4819,7 +4916,8 @@ static void __kmp_initialize_team(kmp_team_t *team, int new_nproc,
 
 #if KMP_AFFINITY_SUPPORTED
 static inline void __kmp_set_thread_place(kmp_team_t *team, kmp_info_t *th,
-                                          int first, int last, int newp) {
+                                          int first, int last, int newp,
+                                          const kmp_affinity_t *places) {
   th->th.th_first_place = first;
   th->th.th_last_place = last;
   th->th.th_new_place = newp;
@@ -4827,8 +4925,8 @@ static inline void __kmp_set_thread_place(kmp_team_t *team, kmp_info_t *th,
     if (__kmp_display_affinity && team->t.t_display_affinity != 1)
       team->t.t_display_affinity = 1;
     // Copy topology information associated with the new place
-    th->th.th_topology_ids = __kmp_affinity.ids[th->th.th_new_place];
-    th->th.th_topology_attrs = __kmp_affinity.attrs[th->th.th_new_place];
+    th->th.th_topology_ids = places->ids[newp];
+    th->th.th_topology_attrs = places->attrs[newp];
   }
 }
 
@@ -4843,11 +4941,23 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
   // Copy the primary thread's place partition to the team struct
   kmp_info_t *master_th = team->t.t_threads[0];
   KMP_DEBUG_ASSERT(master_th != NULL);
+  const kmp_affinity_t *places = &__kmp_affinity;
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (master_th->th.th_domain)
+    places = __kmp_cpu_domain_places(master_th->th.th_domain);
+  if (master_th->th.th_domain && !places->num_masks) {
+    for (int f = 0; f < team->t.t_nproc; ++f) {
+      kmp_info_t *th = team->t.t_threads[f];
+      th->th.th_new_place = th->th.th_current_place;
+    }
+    return;
+  }
+#endif
+  int num_masks = places->num_masks;
   kmp_proc_bind_t proc_bind = team->t.t_proc_bind;
   int first_place = master_th->th.th_first_place;
   int last_place = master_th->th.th_last_place;
   int masters_place = master_th->th.th_current_place;
-  int num_masks = __kmp_affinity.num_masks;
   team->t.t_first_place = first_place;
   team->t.t_last_place = last_place;
 
@@ -4870,7 +4980,8 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
     for (f = 1; f < n_th; f++) {
       kmp_info_t *th = team->t.t_threads[f];
       KMP_DEBUG_ASSERT(th != NULL);
-      __kmp_set_thread_place(team, th, first_place, last_place, masters_place);
+      __kmp_set_thread_place(team, th, first_place, last_place, masters_place,
+                             places);
 
       KA_TRACE(100, ("__kmp_partition_places: primary: T#%d(%d:%d) place %d "
                      "partition = [%d,%d]\n",
@@ -4901,7 +5012,8 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
         } else {
           place++;
         }
-        __kmp_set_thread_place(team, th, first_place, last_place, place);
+        __kmp_set_thread_place(team, th, first_place, last_place, place,
+                               places);
 
         KA_TRACE(100, ("__kmp_partition_places: close: T#%d(%d:%d) place %d "
                        "partition = [%d,%d]\n",
@@ -4920,7 +5032,8 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
         kmp_info_t *th = team->t.t_threads[f];
         KMP_DEBUG_ASSERT(th != NULL);
 
-        __kmp_set_thread_place(team, th, first_place, last_place, place);
+        __kmp_set_thread_place(team, th, first_place, last_place, place,
+                               places);
         s_count++;
 
         if ((s_count == S) && rem && (gap_ct == gap)) {
@@ -4972,7 +5085,13 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
     if (n_th <= n_places) {
       int place = -1;
 
-      if (n_places != num_masks) {
+      // A nested primary can start in the middle of the local list. Use
+      // the partition walk so its subpartitions wrap at the domain boundary.
+      bool walk = n_places != num_masks;
+#if KMP_CPU_DOMAINS_SUPPORTED
+      walk |= master_th->th.th_domain && masters_place != 0;
+#endif
+      if (walk) {
         int S = n_places / n_th;
         int s_count, rem, gap, gap_ct;
 
@@ -5010,7 +5129,7 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
             rem--;
             gap_ct = 0;
           }
-          __kmp_set_thread_place(team, th, fplace, place, nplace);
+          __kmp_set_thread_place(team, th, fplace, place, nplace, places);
           gap_ct++;
 
           if (place == last_place) {
@@ -5076,7 +5195,7 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
             KMP_DEBUG_ASSERT(last_place >= first_place);
             th = team->t.t_threads[f];
             KMP_DEBUG_ASSERT(th);
-            __kmp_set_thread_place(team, th, first, last, place);
+            __kmp_set_thread_place(team, th, first, last, place, places);
             KA_TRACE(100,
                      ("__kmp_partition_places: spread: T#%d(%d:%d) place %d "
                       "partition = [%d,%d], spacing = %.4f\n",
@@ -5102,7 +5221,7 @@ static void __kmp_partition_places(kmp_team_t *team, int update_master_only) {
         kmp_info_t *th = team->t.t_threads[f];
         KMP_DEBUG_ASSERT(th != NULL);
 
-        __kmp_set_thread_place(team, th, place, place, place);
+        __kmp_set_thread_place(team, th, place, place, place, places);
         s_count++;
 
         if ((s_count == S) && rem && (gap_ct == gap)) {
@@ -5400,7 +5519,14 @@ kmp_team_t *__kmp_allocate_team(kmp_root_t *root, int new_nproc, int max_nproc,
            primary thread, so if a lot of workers are created on the single
            core quickly, they don't get a chance to set their own affinity for
            a long time. */
-        kmp_affinity_raii_t new_temp_affinity{__kmp_affin_fullMask};
+        // A device root must never be rebound outside its domain, not even
+        // briefly, and its workers inherit this mask.
+        const kmp_affin_mask_t *creation_mask = __kmp_affin_fullMask;
+#if KMP_CPU_DOMAINS_SUPPORTED
+        if (root->r.r_domain)
+          creation_mask = __kmp_cpu_domain_mask(root->r.r_domain);
+#endif
+        kmp_affinity_raii_t new_temp_affinity{creation_mask};
 #endif
 
         /* allocate new threads for the hot team */
@@ -5722,7 +5848,9 @@ void __kmp_free_team(kmp_root_t *root, kmp_team_t *team, kmp_info_t *master) {
             break;
           }
 #endif
-          // first check if thread is sleeping
+          // A worker can go to sleep after the first poll. Recheck its
+          // sleep location and flag type even when KMP_CPU_PAUSE is empty.
+          KMP_MB();
           if (th->th.th_sleep_loc)
             __kmp_null_resume_wrapper(th);
           KMP_CPU_PAUSE();
@@ -5749,7 +5877,7 @@ void __kmp_free_team(kmp_root_t *root, kmp_team_t *team, kmp_info_t *master) {
     }
 
     // Before clearing parent pointer, check if nested_nth list should be freed
-    if (team->t.t_nested_nth && team->t.t_nested_nth != &__kmp_nested_nth &&
+    if (team->t.t_nested_nth && !team->t.t_nested_nth->shared &&
         team->t.t_nested_nth != team->t.t_parent->t.t_nested_nth) {
       KMP_INTERNAL_FREE(team->t.t_nested_nth->nth);
       KMP_INTERNAL_FREE(team->t.t_nested_nth);
@@ -6514,11 +6642,16 @@ void __kmp_internal_end_library(int gtid_req) {
     return;
   }
 
-  // exit() on a hidden helper thread cannot join the helper team. Leave the
-  // runtime as it is for the rest of process shutdown, as for a worker thread
-  // below.
+  // exit() on a hidden helper thread cannot join the helper team, and neither
+  // can a thread of a CPU domain, whose region a helper may be polling. Leave
+  // the runtime as it is for the rest of process shutdown, as for a worker
+  // thread below.
   int caller = (gtid_req >= 0) ? gtid_req : __kmp_gtid_get_specific();
-  if (KMP_HIDDEN_HELPER_THREAD(caller)) {
+  bool in_use = KMP_HIDDEN_HELPER_THREAD(caller);
+#if KMP_CPU_DOMAINS_SUPPORTED
+  in_use = in_use || __kmp_cpu_domain_thread();
+#endif
+  if (in_use) {
     __kmp_unregister_library();
     return;
   }
@@ -7958,17 +8091,27 @@ static void __kmp_push_thread_limit(kmp_info_t *thr, int num_teams,
   KMP_DEBUG_ASSERT(__kmp_avail_proc);
   KMP_DEBUG_ASSERT(__kmp_dflt_team_nth);
 
+  // Inside a CPU domain the device's processors and nthreads-var apply.
+  int avail_proc = __kmp_avail_proc;
+  int dflt_team_nth = __kmp_dflt_team_nth;
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (thr->th.th_domain) {
+    avail_proc = __kmp_cpu_domain_num_procs(thr);
+    dflt_team_nth = thr->th.th_current_task->td_icvs.nproc;
+  }
+#endif
   if (num_threads == 0) {
-    if (__kmp_teams_thread_limit > 0) {
-      num_threads = __kmp_teams_thread_limit;
+    int limit = __kmp_get_teams_thread_limit();
+    if (limit > 0) {
+      num_threads = limit;
     } else {
-      num_threads = __kmp_avail_proc / num_teams;
+      num_threads = avail_proc / num_teams;
     }
     // adjust num_threads w/o warning as it is not user setting
     // num_threads = min(num_threads, nthreads-var, thread-limit-var)
     // no thread_limit clause specified -  do not change thread-limit-var ICV
-    if (num_threads > __kmp_dflt_team_nth) {
-      num_threads = __kmp_dflt_team_nth; // honor nthreads-var ICV
+    if (num_threads > dflt_team_nth) {
+      num_threads = dflt_team_nth; // honor nthreads-var ICV
     }
     if (num_threads > thr->th.th_current_task->td_icvs.thread_limit) {
       num_threads = thr->th.th_current_task->td_icvs.thread_limit;
@@ -7989,8 +8132,8 @@ static void __kmp_push_thread_limit(kmp_info_t *thr, int num_teams,
     // Store new thread limit; old limit is saved in th_cg_roots list
     thr->th.th_current_task->td_icvs.thread_limit = num_threads;
     // num_threads = min(num_threads, nthreads-var)
-    if (num_threads > __kmp_dflt_team_nth) {
-      num_threads = __kmp_dflt_team_nth; // honor nthreads-var ICV
+    if (num_threads > dflt_team_nth) {
+      num_threads = dflt_team_nth; // honor nthreads-var ICV
     }
     if (num_teams * num_threads > __kmp_teams_max_nth) {
       int new_threads = __kmp_teams_max_nth / num_teams;
@@ -8024,8 +8167,9 @@ void __kmp_push_num_teams(ident_t *id, int gtid, int num_teams,
     num_teams = 1;
   }
   if (num_teams == 0) {
-    if (__kmp_nteams > 0) {
-      num_teams = __kmp_nteams;
+    int nteams = __kmp_get_max_teams();
+    if (nteams > 0) {
+      num_teams = nteams;
     } else {
       num_teams = 1; // default number of teams is 1.
     }
@@ -8066,7 +8210,9 @@ void __kmp_push_num_teams_51(ident_t *id, int gtid, int num_teams_lb,
     num_teams_lb = num_teams_ub;
 
   if (num_teams_lb == 0 && num_teams_ub == 0) { // no num_teams clause
-    num_teams = (__kmp_nteams > 0) ? __kmp_nteams : num_teams;
+    int nteams = __kmp_get_max_teams();
+    if (nteams > 0)
+      num_teams = nteams;
     if (num_teams > __kmp_teams_max_nth) {
       if (!__kmp_reserve_warn) {
         __kmp_reserve_warn = 1;
@@ -8331,6 +8477,9 @@ static int __kmp_load_balance_nproc(kmp_root_t *root, int set_nproc) {
 /* NOTE: this is called with the __kmp_init_lock held */
 void __kmp_cleanup(void) {
   int f;
+#if KMP_CPU_DOMAINS_SUPPORTED
+  __kmp_cpu_domain_cleanup();
+#endif
 
   KA_TRACE(10, ("__kmp_cleanup: enter\n"));
 
@@ -9204,14 +9353,18 @@ int __kmp_pause_resource(kmp_pause_status_t level) {
       return 0;
     }
   } else if (level == kmp_hard_paused || level == kmp_stop_tool_paused) {
-    // requesting hard pause or stop_tool pause
-    if (__kmp_pause_status != kmp_not_paused) {
-      // error message about already being paused
+    // Exclude entry before inspecting pause status or starting shutdown.
+#if KMP_CPU_DOMAINS_SUPPORTED
+    if (!__kmp_cpu_domain_begin_pause())
       return 1;
-    } else {
+#endif
+    bool can_pause = __kmp_pause_status == kmp_not_paused;
+    if (can_pause)
       __kmp_hard_pause();
-      return 0;
-    }
+#if KMP_CPU_DOMAINS_SUPPORTED
+    __kmp_cpu_domain_end_pause();
+#endif
+    return can_pause ? 0 : 1;
   } else {
     // error message about invalid level
     return 1;

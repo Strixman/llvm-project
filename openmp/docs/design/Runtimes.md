@@ -686,6 +686,54 @@ OpenMP run-time library during program execution.
 
 **Default:** `true`
 
+### CPU domains for offload device roots
+
+A CPU domain lets a thread outside any OpenMP team become the initial thread of
+an offload device whose OpenMP threads stay on a given set of CPUs. It is an
+internal mechanism, used by the host plugin's CPU groups
+(`LIBOMPTARGET_HOST_CPU_GROUPS`, see the `libomptarget` section); programs do
+not call it. The plugin obtains an immutable function table from the weak
+reference to `__kmpc_get_cpu_domain_interface`. The argument is an exact ABI
+generation (2 in this build). The getter returns null for an unknown generation.
+An incompatible signature requires a new generation. Within a generation,
+fields may only be appended. A consumer checks the size of the required
+prefix before use and checks each optional extension separately. Use the
+matching runtime and plugin from the same build.
+
+Each region of a domain starts from the device's initial state (ICVs, the
+thread-count list, the default allocator and pending clauses), and its tasks
+finish before the region returns. A domain's team sizes come from the device's
+own variables, never from the host's: `OMP_NUM_THREADS_DEV_<n>`, else
+`OMP_NUM_THREADS_DEV`, else `OMP_NUM_THREADS_ALL`, else the number of CPUs in
+the domain, with every level of a nested list. `OMP_NUM_TEAMS` and
+`OMP_TEAMS_THREAD_LIMIT` work the same way with their `_DEV_<n>`, `_DEV` and
+`_ALL` forms. Other settings, including the initial thread limit, come from the
+host. Each domain has its own contention group. Host threads start hidden
+helpers on demand. Their CPU sets can overlap group CPUs. A hard pause
+(`omp_pause_resource_all(omp_pause_hard)`) is refused while a domain's root
+thread lives. CPU domains need the shared libomp: groups are refused when a
+program links libomp statically.
+
+Inside a domain, the place list is the domain's own, numbered from 0:
+`omp_get_num_places()`, the place and partition queries and `OMP_PROC_BIND`
+binding all use it. The runtime keeps host places that intersect the group
+in host order and restricts them to the group's CPUs. A contiguous exact
+match can reuse the original masks. If coverage is incomplete, the runtime
+uses the topology's granularity masks where available. Group assignment
+does not reserve CPUs against other host threads.
+
+Thread counts that libomp keeps for the whole process are not per domain:
+
+- `OMP_DYNAMIC=true` sizes a domain's team from process-wide counts, so load
+  elsewhere can make it smaller than the domain, never larger than requested.
+- `KMP_DEVICE_THREAD_LIMIT` (`KMP_ALL_THREADS`) is one limit for the host and
+  every domain together; a host team can be cut by threads that domains hold.
+  `OMP_THREAD_LIMIT` applies per contention group, and each domain's root
+  starts one.
+- Oversubscription is process-wide. Unless `KMP_BLOCKTIME` is set, libomp
+  can reduce block time to zero when the thread count exceeds the available
+  CPUs and restore it as threads retire.
+
 (libomptarget)=
 
 ## LLVM/OpenMP Target Host Runtime (`libomptarget`)
@@ -704,6 +752,7 @@ variables is defined below.
 > - `LIBOMPTARGET_PROFILE_GRANULARITY=<Num> (default 500, in us)`
 > - `LIBOMPTARGET_MEMORY_MANAGER_THRESHOLD=<Num>`
 > - `LIBOMPTARGET_INFO=<Num>`
+> - `LIBOMPTARGET_HOST_CPU_GROUPS=<Name>:<CPU list>[;<Name>:<CPU list>]...`
 > - `LIBOMPTARGET_HEAP_SIZE=<Num>`
 > - `LIBOMPTARGET_STACK_SIZE=<Num>`
 > - `LIBOMPTARGET_MAP_FORCE_ATOMIC=[TRUE/FALSE] (default TRUE)`
@@ -1006,6 +1055,106 @@ double sum(double *A, std::size_t N) {
   return sum;
 }
 ```
+
+#### LIBOMPTARGET_HOST_CPU_GROUPS
+
+**Experimental, Linux only.** Turns each named group of CPUs into a device of
+the host plugin. A region offloaded to a group runs on that group's own root
+thread, and the root and every OpenMP thread it creates stay on the group's
+CPUs. This makes CPU clusters of a heterogeneous host (big and little cores,
+or clusters with different vector lengths) usable as separate devices, each
+with its own OpenMP state. Unset or empty, the host plugin behaves as without
+this variable.
+
+```sh
+export LIBOMPTARGET_HOST_CPU_GROUPS="big:0-3;little:4-7"
+```
+
+**Syntax and validation.** `<Name>:<CPU list>` entries are separated by `;`.
+A name has 1 to 32 characters from `A-Z a-z 0-9 _ -` and appears once. A CPU
+list uses the Linux format, such as `0-3,8,10-11`. The whole variable is
+refused if any group fails a rule: an empty group or a missing `:`, a bad
+name, a CPU that is not a possible CPU of this system, a CPU in two groups, an
+offline CPU, or a CPU that is not authorized. A CPU is authorized if it is in
+the CPU set the process started with. A refused variable
+gives no host-plugin devices and prints one error naming the token and the
+rule, for example `LIBOMPTARGET_HOST_CPU_GROUPS refused: CPU 4 of group 'x' is
+not in the CPU set this process started with`.
+CPU groups need the shared libomp the program uses; with a static libomp the
+variable is refused.
+
+**Devices.** A valid variable gives one device per group, in the listed order,
+instead of the four ordinary host devices. Each device's UID is
+`<plugin>-cpugroup-<Name>`, for example `x86_64-cpugroup-big`. Find a group
+with `omp_get_device_from_uid()`, not by number: device numbers depend on the
+other plugins that found devices.
+
+**Inside a group's region.**
+
+| Query or setting | Value |
+| --- | --- |
+| `omp_get_num_procs()` | The number of CPUs in the group |
+| `omp_get_device_num()` | The group's device number |
+| `omp_is_initial_device()` | 0 |
+| Places | The group's own place list, numbered from 0 (see "CPU domains" in the `libomp` section) |
+| Team sizes and teams defaults | `OMP_NUM_THREADS_DEV_<n>`, `OMP_NUM_THREADS_DEV` or `OMP_NUM_THREADS_ALL`, else the group's CPU count; `OMP_NUM_TEAMS` and `OMP_TEAMS_THREAD_LIMIT` likewise. The host's values never apply |
+| Other ICVs, allocator, pending clauses | The host's initial values, fresh in every region |
+| `kmp_set_affinity()`, `kmp_set_thread_affinity_mask_initial()` | Refused |
+
+**Execution.** Each group has one persistent root. It processes queued copies,
+fills and kernels in submission order. A copy of less than 4 KiB that has no
+earlier work to wait for runs on the calling thread. Distinct groups can run
+concurrently. Blocking launches wait for completion. For `target nowait`,
+libomp's target tasks use the existing asynchronous query mechanism when
+available and synchronize otherwise. Task dependencies still determine when
+work can be submitted. Polling may switch to a blocking wait. The root and
+blocking waiters use `OMP_WAIT_POLICY` and `KMP_BLOCKTIME`. The default block
+time is 0 on x86 processors with different core types, so each launch there
+wakes sleeping threads. It also becomes 0 on any machine once the host and the
+groups together have more threads than CPUs. Parallel regions in a group then
+cost several times more to start. To avoid that, leave the launching thread's
+CPU out of the groups and limit the host's own team, for example with
+`OMP_NUM_THREADS`, or set `KMP_BLOCKTIME`, for example to `200ms`.
+
+A target construct reached from inside a group's region (through host code it
+calls) is refused before any data is mapped, and the program stops with a
+message. The root's stack size follows `OMP_STACKSIZE`.
+
+**Processes and runtime state.** A child of a multithreaded process should call
+`exec` or `_exit` after `fork()`. The plugin rejects inherited launches and
+allocations. Inherited runtime and loader locks can still be held by threads
+that no longer exist. A hard pause (`omp_pause_resource_all(omp_pause_hard)`)
+is refused while a group's root lives; a soft pause works. `exit()` called
+inside a group's region ends the process without waiting for the region. If the
+program ends without waiting for its `target nowait` regions, the regions of
+the thread that ends it complete first. Regions of other threads get a short
+time to finish and are then left behind.
+
+**Images.** A group loads its own image with local symbol visibility.
+Constructors and resolvers can execute on the loader thread.
+A group accepts only ELF images. A bitcode image is refused with
+`CPU group '<Name>' accepts only ELF images`. On RISC-V an image is also
+checked before it is loaded against the extensions and vector length that the
+image requires: an image that needs an extension or a vector length the
+group's CPUs lack is refused (`CPUs of group '<Name>' lack ...`), and so is an
+image the start-up CPUs that load it cannot run (`... which the host CPUs that
+load it lack`). A refused image's constructors never run.
+
+**Memory.** Host and groups share one address space. Map clauses copy data as
+on the ordinary host device. With `#pragma omp requires unified_shared_memory`
+in every translation unit that offloads, mapped data uses host addresses and no
+payload is copied; `close` maps, private copies and reductions may still copy.
+Group devices report host storage accessible through
+`omp_target_is_accessible()`. This does not enable automatic zero-copy.
+Queued copies execute on the group CPUs. First touch can help locality,
+subject to the operating system's policy and allocator reuse.
+
+**Debugging.** In a build with `LIBOMPTARGET_ENABLE_DEBUG`,
+`LIBOMPTARGET_DEBUG` prints each group's CPUs, the device number, each
+root's start (with its stack size and wait
+time) and stop, and on RISC-V the extensions and vector length found for each
+group and for the start-up CPUs, and the extensions assumed for the whole
+machine.
 
 #### LIBOMPTARGET_STACK_SIZE
 

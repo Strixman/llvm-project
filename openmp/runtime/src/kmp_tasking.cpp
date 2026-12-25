@@ -1206,7 +1206,15 @@ kmp_task_t *__kmp_task_alloc(ident_t *loc_ref, kmp_int32 gtid,
     __kmp_middle_initialize();
 
   if (flags->hidden_helper) {
-    if (__kmp_enable_hidden_helper) {
+    // A task created inside a CPU-group device region stays on that device's
+    // threads: a hidden helper would run it on host CPUs, and a domain thread
+    // must never create hidden helpers (they would inherit its CPU mask). It
+    // runs as a regular task, as when hidden helpers are disabled.
+    bool from_domain = false;
+#if KMP_CPU_DOMAINS_SUPPORTED
+    from_domain = thread->th.th_domain != nullptr;
+#endif
+    if (__kmp_enable_hidden_helper && !from_domain) {
       if (!TCR_4(__kmp_init_hidden_helper))
         __kmp_hidden_helper_initialize();
     } else {
@@ -5093,6 +5101,10 @@ void __kmpc_finish_target_tasks() {
   if (gtid < 0 || KMP_HIDDEN_HELPER_THREAD(gtid) || !KMP_UBER_GTID(gtid) ||
       __kmp_root[gtid]->r.r_active)
     return;
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (__kmp_cpu_domain_thread())
+    return;
+#endif
   kmp_task_team_t *task_team = __kmp_threads[gtid]->th.th_task_team;
   if (task_team && task_team->tt.tt_hidden_helper_task_encountered)
     __kmpc_omp_taskwait(NULL, gtid);

@@ -887,6 +887,11 @@ int FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_NUM_PROCS)(void) {
     }
   }
 #endif
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // Inside a CPU-group device region: the device's processors.
+  if (kmp_info_t *th = __kmp_cpu_domain_thread())
+    return __kmp_cpu_domain_num_procs(th);
+#endif
   return __kmp_avail_proc;
 #endif
 }
@@ -1117,6 +1122,12 @@ int FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_NUM_PLACES)(void) {
       __kmp_assign_root_init_mask();
     }
   }
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // Inside a CPU-group device region, place queries see only the device's
+  // places, numbered from 0.
+  if (kmp_info_t *th = __kmp_cpu_domain_thread())
+    return __kmp_cpu_domain_places(th->th.th_domain)->num_masks;
+#endif
   return __kmp_affinity.num_masks;
 #endif
 }
@@ -1140,6 +1151,10 @@ int FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_PLACE_NUM_PROCS)(int place_num) {
       __kmp_assign_root_init_mask();
     }
   }
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (kmp_info_t *th = __kmp_cpu_domain_thread())
+    return __kmp_cpu_domain_place_procs(th, place_num, nullptr, 0);
+#endif
   if (place_num < 0 || place_num >= (int)__kmp_affinity.num_masks)
     return 0;
   kmp_affin_mask_t *mask = KMP_CPU_INDEX(__kmp_affinity.masks, place_num);
@@ -1178,6 +1193,12 @@ void FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_PLACE_PROC_IDS)(int place_num,
       __kmp_assign_root_init_mask();
     }
   }
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (kmp_info_t *th = __kmp_cpu_domain_thread()) {
+    __kmp_cpu_domain_place_procs(th, place_num, ids, INT_MAX);
+    return;
+  }
+#endif
   if (place_num < 0 || place_num >= (int)__kmp_affinity.num_masks)
     return;
   kmp_affin_mask_t *mask = KMP_CPU_INDEX(__kmp_affinity.masks, place_num);
@@ -1246,6 +1267,10 @@ int FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_PARTITION_NUM_PLACES)(void) {
   if (thread->th.th_team->t.t_level == 0 && !__kmp_affinity.flags.reset) {
     __kmp_assign_root_init_mask();
   }
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (thread->th.th_domain)
+    return __kmp_cpu_domain_partition(thread, nullptr, nullptr);
+#endif
   first_place = thread->th.th_first_place;
   last_place = thread->th.th_last_place;
   if (first_place < 0 || last_place < 0)
@@ -1275,6 +1300,12 @@ KMP_EXPAND_NAME(FTN_GET_PARTITION_PLACE_NUMS)(int *place_nums) {
   if (thread->th.th_team->t.t_level == 0 && !__kmp_affinity.flags.reset) {
     __kmp_assign_root_init_mask();
   }
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (thread->th.th_domain) {
+    __kmp_cpu_domain_partition(thread, place_nums, nullptr);
+    return;
+  }
+#endif
   first_place = thread->th.th_first_place;
   last_place = thread->th.th_last_place;
   if (first_place < 0 || last_place < 0)
@@ -1308,6 +1339,12 @@ void FTN_STDCALL FTN_GET_PARTITION_PLACE_NUMS_8(kmp_int64 *place_nums) {
   if (thread->th.th_team->t.t_level == 0 && !__kmp_affinity.flags.reset) {
     __kmp_assign_root_init_mask();
   }
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (thread->th.th_domain) {
+    __kmp_cpu_domain_partition(thread, nullptr, place_nums);
+    return;
+  }
+#endif
   first_place = thread->th.th_first_place;
   last_place = thread->th.th_last_place;
   if (first_place < 0 || last_place < 0)
@@ -1389,6 +1426,12 @@ int FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_NUM_DEVICES)(void) {
 int FTN_STDCALL KMP_EXPAND_NAME(FTN_IS_INITIAL_DEVICE)(void)
     KMP_WEAK_ATTRIBUTE_EXTERNAL;
 int FTN_STDCALL KMP_EXPAND_NAME(FTN_IS_INITIAL_DEVICE)(void) {
+#if KMP_CPU_DOMAINS_SUPPORTED && !defined(KMP_STUB)
+  // Inside a CPU-group device region, reached through a call the compiler
+  // could not resolve to the device variant (a function pointer).
+  if (__kmp_cpu_domain_thread())
+    return 0;
+#endif
   return 1; // This is the host
 }
 
@@ -1751,6 +1794,11 @@ int FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_MAX_TASK_PRIORITY)(void) {
 // Compiler/libomptarget will handle this if called inside target.
 int FTN_STDCALL FTN_GET_DEVICE_NUM(void) KMP_WEAK_ATTRIBUTE_EXTERNAL;
 int FTN_STDCALL FTN_GET_DEVICE_NUM(void) {
+#if KMP_CPU_DOMAINS_SUPPORTED && !defined(KMP_STUB)
+  // Inside a CPU-group device region: that device's number.
+  if (kmp_info_t *th = __kmp_cpu_domain_thread())
+    return __kmp_cpu_domain_device_num(th);
+#endif
   return KMP_EXPAND_NAME(FTN_GET_INITIAL_DEVICE)();
 }
 const char *FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_UID_FROM_DEVICE)(int device_num)

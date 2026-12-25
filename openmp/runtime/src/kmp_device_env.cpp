@@ -24,6 +24,8 @@
 // per OpenMP 6.0.
 static char const *const __kmp_device_env_eligible_names[] = {
     "OMP_NUM_THREADS",
+    "OMP_NUM_TEAMS",
+    "OMP_TEAMS_THREAD_LIMIT",
     NULL,
 };
 

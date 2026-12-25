@@ -1654,6 +1654,38 @@ kmp_affin_mask_t *__kmp_affinity_get_offline_cpus() {
   return __kmp_parse_cpu_list("/sys/devices/system/cpu/offline");
 }
 
+#if KMP_OS_LINUX
+// With norespect, the online CPUs are only candidates. A restricted task
+// may get a smaller set, or the kernel may reject the whole request. In the
+// latter case grow the original mask one CPU at a time, keeping only CPUs
+// that can be bound together. Never change the saved startup mask.
+static int __kmp_affinity_check_machine_mask(kmp_affin_mask_t *mask,
+                                             kmp_affin_mask_t *original) {
+  int cpu;
+  if (__kmp_set_system_affinity(mask, FALSE) != 0) {
+    kmp_affin_mask_t *allowed;
+    KMP_CPU_ALLOC(allowed);
+    KMP_CPU_COPY(allowed, original);
+    KMP_CPU_SET_ITERATE(cpu, mask) {
+      if (!KMP_CPU_ISSET(cpu, mask) || KMP_CPU_ISSET(cpu, allowed))
+        continue;
+      KMP_CPU_SET(cpu, allowed);
+      if (__kmp_set_system_affinity(allowed, FALSE) != 0)
+        KMP_CPU_CLR(cpu, allowed);
+    }
+    KMP_CPU_FREE(allowed);
+  }
+  __kmp_get_system_affinity(mask, TRUE);
+  __kmp_set_system_affinity(original, TRUE);
+  int count = 0;
+  KMP_CPU_SET_ITERATE(cpu, mask) {
+    if (KMP_CPU_ISSET(cpu, mask))
+      ++count;
+  }
+  return count;
+}
+#endif
+
 // Return the number of available procs
 int __kmp_affinity_entire_machine_mask(kmp_affin_mask_t *mask) {
   int avail_proc = 0;
@@ -4703,6 +4735,127 @@ static void __kmp_affinity_get_mask_topology_info(const kmp_affin_mask_t *mask,
   }
 }
 
+#if KMP_CPU_DOMAINS_SUPPORTED
+// Preserve the parser's order, including explicit places and partial cores.
+// The host arrays are shared by all roots, so never edit them in place.
+void __kmp_affinity_build_domain_places(kmp_affinity_t &local,
+                                        kmp_affin_mask_t *domain,
+                                        int num_cpus) {
+  const kmp_affinity_t &host = __kmp_affinity;
+  local = {};
+  kmp_affin_mask_t *covered, *part;
+  KMP_CPU_ALLOC(covered);
+  KMP_CPU_ALLOC(part);
+  KMP_CPU_ZERO(covered);
+  int first = -1, last = -1, intersections = 0;
+  bool contiguous = true;
+  for (unsigned i = 0; i < host.num_masks; ++i) {
+    auto *mask = KMP_CPU_INDEX(host.masks, i);
+    KMP_CPU_COPY(part, mask);
+    KMP_CPU_AND(part, domain);
+    if (KMP_CPU_ISEMPTY(part))
+      continue;
+    ++intersections;
+    if (!KMP_CPU_EQUAL(mask, part))
+      continue;
+    if (first < 0)
+      first = i;
+    else if ((int)i != last + 1)
+      contiguous = false;
+    last = i;
+    KMP_CPU_UNION(covered, part);
+  }
+
+  bool exact = first >= 0 && contiguous && KMP_CPU_EQUAL(covered, domain);
+  int capacity = exact ? last - first + 1 : intersections + num_cpus;
+  KMP_CPU_ALLOC_ARRAY(local.masks, capacity);
+  KMP_CPU_ZERO(covered);
+  auto append = [&](const kmp_affin_mask_t *mask) {
+    KMP_DEBUG_ASSERT((int)local.num_masks < capacity);
+    auto *dest = KMP_CPU_INDEX(local.masks, local.num_masks);
+    KMP_CPU_COPY(dest, mask);
+    KMP_CPU_UNION(covered, dest);
+    ++local.num_masks;
+  };
+  if (exact) {
+    for (int i = first; i <= last; ++i)
+      append(KMP_CPU_INDEX(host.masks, i));
+  } else {
+    // With duplicates, sortTopology emits a mask per hardware thread,
+    // even when several threads share a core or socket mask. Keep one
+    // occurrence per remaining CPU, without folding explicit places.
+    kmp_affin_mask_t *remaining = nullptr;
+    if (host.flags.dups && host.type != affinity_explicit) {
+      KMP_CPU_ALLOC(remaining);
+      KMP_CPU_COPY(remaining, domain);
+    }
+    for (unsigned i = 0; i < host.num_masks; ++i) {
+      KMP_CPU_COPY(part, KMP_CPU_INDEX(host.masks, i));
+      KMP_CPU_AND(part, domain);
+      if (KMP_CPU_ISEMPTY(part))
+        continue;
+      if (remaining) {
+        int cpu;
+        KMP_CPU_SET_ITERATE(cpu, part) {
+          if (KMP_CPU_ISSET(cpu, remaining)) {
+            KMP_CPU_CLR(cpu, remaining);
+            break;
+          }
+        }
+        if (cpu == part->end())
+          continue;
+      }
+      append(part);
+    }
+    if (remaining)
+      KMP_CPU_FREE(remaining);
+    // A user place list may omit CPUs. Use the same granularity masks
+    // computed by the host parser for the remaining topology entries.
+    for (int i = 0; __kmp_topology && i < __kmp_topology->get_num_hw_threads();
+         ++i) {
+      int cpu = __kmp_topology->at(i).os_id;
+      if (!KMP_CPU_ISSET(cpu, domain) || KMP_CPU_ISSET(cpu, covered) ||
+          (unsigned)cpu >= host.num_os_id_masks)
+        continue;
+      KMP_CPU_COPY(part, KMP_CPU_INDEX(host.os_id_masks, cpu));
+      KMP_CPU_AND(part, domain);
+      if (KMP_CPU_ISSET(cpu, part))
+        append(part);
+    }
+  }
+  KMP_CPU_FREE(part);
+  bool complete = KMP_CPU_EQUAL(covered, domain);
+  KMP_CPU_FREE(covered);
+  if (!complete) {
+    // An incomplete list cannot implement binding. Keep confinement even
+    // when the policy cannot be honored.
+    KMP_CPU_FREE_ARRAY(local.masks, capacity);
+    local.masks = nullptr;
+    local.num_masks = 0;
+    if (host.num_masks && host.type != affinity_none)
+      KMP_AFF_WARNING(host, AffThreadsMayMigrate);
+    return;
+  }
+  local.ids = (kmp_affinity_ids_t *)__kmp_allocate(sizeof(*local.ids) *
+                                                   local.num_masks);
+  local.attrs = (kmp_affinity_attrs_t *)__kmp_allocate(sizeof(*local.attrs) *
+                                                       local.num_masks);
+  for (unsigned i = 0; i < local.num_masks; ++i) {
+    auto *mask = KMP_CPU_INDEX(local.masks, i);
+    int cpu = mask->begin();
+    if (KMP_CPU_ISSET(cpu, __kmp_affin_fullMask)) {
+      __kmp_affinity_get_mask_topology_info(mask, local.ids[i], local.attrs[i]);
+    } else {
+      // The OS ID is known, but there is no corresponding topology entry.
+      local.ids[i].os_id = cpu;
+      for (int &id : local.ids[i].ids)
+        id = kmp_hw_thread_t::UNKNOWN_ID;
+      local.attrs[i] = KMP_AFFINITY_ATTRS_UNKNOWN;
+    }
+  }
+}
+#endif
+
 static void __kmp_affinity_get_thread_topology_info(kmp_info_t *th) {
   if (!KMP_AFFINITY_CAPABLE())
     return;
@@ -4836,8 +4989,16 @@ static void __kmp_aux_affinity_initialize_masks(kmp_affinity_t &affinity) {
                                   __kmp_affin_fullMask);
         KMP_INFORM(InitOSProcSetNotRespect, env_var, buf);
       }
+#if KMP_CPU_DOMAINS_SUPPORTED
+      // CPU domains admit only CPUs of the mask the process started with.
+      __kmp_cpu_domain_save_initial_mask(__kmp_affin_fullMask);
+#endif
       __kmp_avail_proc =
           __kmp_affinity_entire_machine_mask(__kmp_affin_fullMask);
+#if KMP_OS_LINUX
+      __kmp_avail_proc = __kmp_affinity_check_machine_mask(
+          __kmp_affin_fullMask, __kmp_affin_origMask);
+#endif
 #if KMP_OS_WINDOWS
       if (__kmp_num_proc_groups <= 1) {
         // Copy expanded full mask if topology has single processor group
@@ -5404,6 +5565,33 @@ void __kmp_affinity_set_init_mask(int gtid, int isa_root) {
   else
     affinity = &__kmp_affinity;
 
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // Threads of a CPU domain never leave it. The root's domain is in its root
+  // structure; a worker inherits the domain of the root that created it.
+  struct kmp_cpu_domain *domain = nullptr;
+  if (!is_hidden_helper)
+    domain = isa_root ? th->th.th_root->r.r_domain : th->th.th_domain;
+  if (domain) {
+    __kmp_cpu_domain_select_init_mask(domain, gtid, isa_root, &i, &mask);
+    th->th.th_current_place = i;
+    if (isa_root) {
+      th->th.th_new_place = i;
+      __kmp_cpu_domain_get_places(domain, &th->th.th_first_place,
+                                  &th->th.th_last_place);
+    } else if (KMP_AFFINITY_NON_PROC_BIND) {
+      __kmp_cpu_domain_get_places(domain, &th->th.th_first_place,
+                                  &th->th.th_last_place);
+    }
+    if (i >= 0) {
+      const auto *local = __kmp_cpu_domain_places(domain);
+      th->th.th_topology_ids = local->ids[i];
+      th->th.th_topology_attrs = local->attrs[i];
+    }
+    KMP_CPU_COPY(th->th.th_affin_mask, mask);
+    return;
+  }
+#endif
+
   if (KMP_AFFINITY_NON_PROC_BIND || is_hidden_helper) {
     if ((affinity->type == affinity_none) ||
         (affinity->type == affinity_balanced) ||
@@ -5517,7 +5705,12 @@ void __kmp_affinity_bind_place(int gtid) {
   // Check that the new place is within this thread's partition.
   KMP_DEBUG_ASSERT(th->th.th_affin_mask != NULL);
   KMP_ASSERT(th->th.th_new_place >= 0);
-  KMP_ASSERT((unsigned)th->th.th_new_place <= __kmp_affinity.num_masks);
+  const kmp_affinity_t *places = &__kmp_affinity;
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (th->th.th_domain)
+    places = __kmp_cpu_domain_places(th->th.th_domain);
+#endif
+  KMP_ASSERT((unsigned)th->th.th_new_place <= places->num_masks);
   if (th->th.th_first_place <= th->th.th_last_place) {
     KMP_ASSERT((th->th.th_new_place >= th->th.th_first_place) &&
                (th->th.th_new_place <= th->th.th_last_place));
@@ -5528,8 +5721,7 @@ void __kmp_affinity_bind_place(int gtid) {
 
   // Copy the thread mask to the kmp_info_t structure,
   // and set this thread's affinity.
-  kmp_affin_mask_t *mask =
-      KMP_CPU_INDEX(__kmp_affinity.masks, th->th.th_new_place);
+  kmp_affin_mask_t *mask = KMP_CPU_INDEX(places->masks, th->th.th_new_place);
   KMP_CPU_COPY(th->th.th_affin_mask, mask);
   th->th.th_current_place = th->th.th_new_place;
 
@@ -5553,6 +5745,13 @@ int __kmp_aux_set_affinity(void **mask) {
   }
 
   gtid = __kmp_entry_gtid();
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // A CPU-group device thread keeps its domain's binding: refuse, even for a
+  // mask inside the domain, because this call also resets the thread's place
+  // partition to the whole host place list.
+  if (__kmp_threads[gtid]->th.th_domain != nullptr)
+    return -1;
+#endif
   KA_TRACE(
       1000, (""); {
         char buf[KMP_AFFIN_MASK_PRINT_LEN];
@@ -5800,6 +5999,11 @@ int __kmp_get_first_osid_with_ecore(void) {
 
 // Dynamic affinity settings - Affinity balanced
 void __kmp_balanced_affinity(kmp_info_t *th, int nthreads) {
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // Threads of a CPU domain keep their domain binding.
+  if (th->th.th_domain)
+    return;
+#endif
   KMP_DEBUG_ASSERT(th);
   bool fine_gran = true;
   int tid = th->th.th_info.ds.ds_tid;
@@ -6077,6 +6281,11 @@ extern "C"
                   "affinity not initialized, returning\n"));
     return -1;
   }
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // The host mask can include CPUs outside this device's execution domain.
+  if (TCR_4(__kmp_cpu_domains_active) && __kmp_threads[gtid]->th.th_domain)
+    return -1;
+#endif
   KA_TRACE(30, ("kmp_set_thread_affinity_mask_initial: "
                 "set full mask for thread %d\n",
                 gtid));

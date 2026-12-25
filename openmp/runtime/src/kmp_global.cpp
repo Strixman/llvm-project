@@ -195,7 +195,7 @@ kmp_uint32 __kmp_init_mxcsr = 0;
 double __kmp_load_balance_interval = 1.0;
 #endif /* USE_LOAD_BALANCE */
 
-kmp_nested_nthreads_t __kmp_nested_nth = {NULL, 0, 0};
+kmp_nested_nthreads_t __kmp_nested_nth = {NULL, 0, 0, true};
 
 #if KMP_USE_ADAPTIVE_LOCKS
 
