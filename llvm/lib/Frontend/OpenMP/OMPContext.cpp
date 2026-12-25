@@ -84,6 +84,8 @@ OMPContext::OMPContext(bool IsDeviceCompilation, Triple TargetTriple,
     case Triple::ppcle:
     case Triple::ppc64:
     case Triple::ppc64le:
+    case Triple::riscv32:
+    case Triple::riscv64:
     case Triple::systemz:
     case Triple::x86:
     case Triple::x86_64:
@@ -126,6 +128,8 @@ OMPContext::OMPContext(bool IsDeviceCompilation, Triple TargetTriple,
     case Triple::ppcle:
     case Triple::ppc64:
     case Triple::ppc64le:
+    case Triple::riscv32:
+    case Triple::riscv64:
     case Triple::systemz:
     case Triple::x86:
     case Triple::x86_64:

@@ -31,6 +31,12 @@ def host_triple_EQ : Joined<["--"], "host-triple=">,
                      Flags<[WrapperOnlyOption]>,
                      MetaVarName<"<triple>">,
                      HelpText<"Triple to use for the host compilation">;
+def host_march_EQ : Joined<["--"], "host-march=">,
+  Flags<[WrapperOnlyOption]>, MetaVarName<"<arch>">,
+  HelpText<"RISC-V host ISA for the registration object">;
+def host_abi_EQ : Joined<["--"], "host-abi=">,
+  Flags<[WrapperOnlyOption]>, MetaVarName<"<abi>">,
+  HelpText<"RISC-V host ABI for the registration object">;
 def device_linker_args_EQ : Joined<["--"], "device-linker=">,
   Flags<[WrapperOnlyOption]>, MetaVarName<"<value> or <triple>=<value>">,
   HelpText<"Arguments to pass to the device linker invocation">;

@@ -7,6 +7,7 @@
 
 // UNSUPPORTED: aarch64-unknown-linux-gnu
 // UNSUPPORTED: x86_64-unknown-linux-gnu
+// UNSUPPORTED: riscv64-unknown-linux-gnu
 // UNSUPPORTED: s390x-ibm-linux-gnu
 
 #include <omp.h>
