@@ -2231,8 +2231,9 @@ CGCallee ItaniumCXXABI::getVirtualFunctionPointer(CodeGenFunction &CGF,
   // For the translation of virtual functions, we need to map the (potential)
   // host vtable to the device vtable. This is done by calling the runtime
   // function
-  // __llvm_omp_indirect_call_lookup.
-  if (CGM.getLangOpts().OpenMPIsTargetDevice) {
+  // __llvm_omp_indirect_call_lookup. Only GPUs have it: a CPU device shares the
+  // host's address space, so the vtable is valid as it is.
+  if (CGM.getLangOpts().OpenMPIsTargetDevice && CGM.getTriple().isGPU()) {
     auto *NewPtrTy = CGM.VoidPtrTy;
     llvm::Type *RtlFnArgs[] = {NewPtrTy};
     llvm::FunctionCallee DeviceRtlFn = CGM.CreateRuntimeFunction(

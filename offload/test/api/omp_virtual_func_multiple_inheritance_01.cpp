@@ -1,5 +1,4 @@
 // RUN: %libomptarget-compilexx-run-and-check-generic
-// REQUIRES: gpu
 
 #include <assert.h>
 #include <omp.h>
