@@ -3509,6 +3509,14 @@ static bool __kmp_affinity_create_cpuinfo_map(int *line,
                      "/sys/devices/system/cpu/cpu%u/topology/core_id",
                      threadInfo[num_avail][osIdIndex]);
         __kmp_read_from_file(path, "%u", &threadInfo[num_avail][coreIdIndex]);
+
+        // core_id may be unique within a cluster of cores only. The first CPU
+        // of a core identifies it in the whole machine.
+        KMP_SNPRINTF(
+            path, sizeof(path),
+            "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list",
+            threadInfo[num_avail][osIdIndex]);
+        __kmp_read_from_file(path, "%u", &threadInfo[num_avail][coreIdIndex]);
         continue;
 #else
       }
