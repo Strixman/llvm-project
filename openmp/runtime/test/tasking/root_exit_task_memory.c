@@ -1,4 +1,5 @@
 // RUN: %libomp-compile-and-run
+// RUN: env OMP_WAIT_POLICY=passive %libomp-run
 // REQUIRES: linux
 
 // Root threads create tasks that the workers of their teams run and free,
