@@ -2649,6 +2649,7 @@ sem_t hidden_helper_task_sem;
 // or the end of the runtime never races with its thread-local cleanup.
 pthread_t hidden_helper_root_handle;
 bool hidden_helper_root_joinable = false;
+bool hidden_helper_joined = false;
 } // namespace
 
 void __kmp_hidden_helper_worker_thread_wait() {
@@ -2704,6 +2705,7 @@ void __kmp_do_initialize_hidden_helper_threads() {
 }
 
 static void __kmp_hidden_helper_forget_root() {
+  hidden_helper_joined = false;
   hidden_helper_root_joinable = false;
 }
 
@@ -2718,9 +2720,15 @@ void __kmp_hidden_helper_threads_join() {
   int status = pthread_join(hidden_helper_root_handle, nullptr);
   KMP_CHECK_SYSFAIL("pthread_join", status);
 
-  // Every helper thread has left the waits that use these objects; destroy
-  // them so that a restart initializes them exactly once again.
-  status = pthread_cond_destroy(&hidden_helper_threads_initz_cond_var);
+  hidden_helper_joined = true;
+}
+
+// The root may exit before a pooled worker leaves its final semaphore wait.
+void __kmp_hidden_helper_threads_destroy() {
+  if (!hidden_helper_joined)
+    return;
+  hidden_helper_joined = false;
+  int status = pthread_cond_destroy(&hidden_helper_threads_initz_cond_var);
   KMP_CHECK_SYSFAIL("pthread_cond_destroy", status);
   status = pthread_cond_destroy(&hidden_helper_threads_deinitz_cond_var);
   KMP_CHECK_SYSFAIL("pthread_cond_destroy", status);

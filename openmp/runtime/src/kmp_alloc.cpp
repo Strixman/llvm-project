@@ -2652,8 +2652,6 @@ end:
   return ptr;
 } // func __kmp_fast_allocate
 
-// Free fast memory and place it on the thread's free list if it is of
-// the correct size.
 // Push the chain head..tail of blocks owned by q_th onto q_th's sync list.
 static void __kmp_fast_free_return(kmp_info_t *q_th, int index, void *head,
                                    void *tail) {
@@ -2689,6 +2687,8 @@ void __kmp_fast_free_flush(kmp_info_t *th) {
   }
 }
 
+// Free fast memory and place it on the thread's free list if it is of
+// the correct size.
 void ___kmp_fast_free(kmp_info_t *this_thr, void *ptr KMP_SRC_LOC_DECL) {
   kmp_mem_descr_t *descr;
   kmp_info_t *alloc_thr;

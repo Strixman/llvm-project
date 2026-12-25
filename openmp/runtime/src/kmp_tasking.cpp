@@ -1399,7 +1399,6 @@ kmp_task_t *__kmp_task_alloc(ident_t *loc_ref, kmp_int32 gtid,
     }
     if (flags->hidden_helper) {
       taskdata->td_flags.task_serial = FALSE;
-      // Increment the number of hidden helper tasks to be executed
       KMP_ATOMIC_INC(&__kmp_unexecuted_hidden_helper_tasks);
     }
   }
@@ -5060,6 +5059,11 @@ is present or gtid is invalid, returns NULL.
 Acqurires a pointer to the target async handle from the current task.
 */
 void **__kmpc_omp_get_target_async_handle_ptr(kmp_int32 gtid) {
+  // Without a query callback, re-enqueueing would execute the target task
+  // a second time. Ask libomptarget to use its blocking path instead.
+#if ENABLE_LIBOMPTARGET
+  if (!tgt_target_nowait_query)
+    return NULL;
   if (gtid == KMP_GTID_DNE)
     return NULL;
 
@@ -5070,6 +5074,25 @@ void **__kmpc_omp_get_target_async_handle_ptr(kmp_int32 gtid) {
     return NULL;
 
   return &taskdata->td_target_data.async_handle;
+#else
+  return NULL;
+#endif
+}
+
+// The offload runtime calls this before it shuts down because the process ends:
+// wait for the target tasks of this thread while they can still run. Never
+// starts the runtime, and does nothing inside a region, which could need the
+// thread that ends the process.
+void __kmpc_finish_target_tasks() {
+  if (!TCR_4(__kmp_init_parallel) || TCR_4(__kmp_global.g.g_done))
+    return;
+  int gtid = __kmp_gtid_get_specific();
+  if (gtid < 0 || KMP_HIDDEN_HELPER_THREAD(gtid) || !KMP_UBER_GTID(gtid) ||
+      __kmp_root[gtid]->r.r_active)
+    return;
+  kmp_task_team_t *task_team = __kmp_threads[gtid]->th.th_task_team;
+  if (task_team && task_team->tt.tt_hidden_helper_task_encountered)
+    __kmpc_omp_taskwait(NULL, gtid);
 }
 
 /*!
