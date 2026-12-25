@@ -25,4 +25,9 @@ std::vector<std::string> platformExtensions(const std::vector<int> &) {
   return {};
 }
 const char *platformName() { return "generic"; }
+
+// No generic machine has such memory.
+std::vector<LocalMemoryRegion> platformLocalMemory(const CPUGroup &) {
+  return {};
+}
 } // namespace llvm::offload::plugin::cpugroups

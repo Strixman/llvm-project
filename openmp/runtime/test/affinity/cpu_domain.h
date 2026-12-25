@@ -10,6 +10,7 @@
 #include <stddef.h>
 
 #include "../../src/kmp_cpu_domain.h"
+typedef kmp_cpu_local_region_t cpu_local_region_t;
 
 extern const kmp_cpu_domain_interface_t *
 __kmpc_get_cpu_domain_interface(uint32_t version);

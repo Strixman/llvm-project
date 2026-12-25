@@ -13,7 +13,8 @@ add_target_library(LLVMOffloadPlugin.host ${machine})
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64$")
   set(cpu_group_platform src/CPUGroupPlatformSpacemitK3.cpp)
   set_source_files_properties(src/CPUGroupPlatformSpacemitK3.cpp
-                              src/CPUGroupRoot.cpp src/rtl.cpp
+                              src/CPUGroupRoot.cpp
+    src/CPUGroupLocalMemory.cpp src/rtl.cpp
                               PROPERTIES COMPILE_OPTIONS "-march=rv64gc")
 else()
   set(cpu_group_platform src/CPUGroupPlatformDefault.cpp)
@@ -26,6 +27,7 @@ if(OMPTARGET_HOST_CPU_GROUPS)
     src/CPUGroups.cpp
     src/CPUGroupISA.cpp
     src/CPUGroupRoot.cpp
+    src/CPUGroupLocalMemory.cpp
     ${cpu_group_platform})
 endif()
 

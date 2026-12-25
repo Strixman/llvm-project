@@ -27,8 +27,10 @@ __kmpc_get_cpu_domain_interface(uint32_t version)
 namespace llvm::offload {
 inline constexpr const char *CPUGroupsEnvVar = "LIBOMPTARGET_HOST_CPU_GROUPS";
 
-static_assert(sizeof(kmp_cpu_domain_interface_t) == 8 + 8 * sizeof(void *));
+static_assert(sizeof(kmp_cpu_domain_interface_t) == 8 + 9 * sizeof(void *));
 
+/// libomp's table, or null. Its last entry, set_local_memory, was added later:
+/// call it only if hasCPULocalMemory().
 inline const kmp_cpu_domain_interface_t *getCPUDomainInterface() {
 #if defined(__linux__) && defined(__ELF__)
   if (!__kmpc_get_cpu_domain_interface)
@@ -36,10 +38,14 @@ inline const kmp_cpu_domain_interface_t *getCPUDomainInterface() {
   const auto *Table =
       __kmpc_get_cpu_domain_interface(KMP_CPU_DOMAIN_INTERFACE_VERSION);
   if (Table && Table->version == KMP_CPU_DOMAIN_INTERFACE_VERSION &&
-      Table->size >= sizeof(*Table))
+      Table->size >= offsetof(kmp_cpu_domain_interface_t, set_local_memory))
     return Table;
 #endif
   return nullptr;
+}
+
+inline bool hasCPULocalMemory(const kmp_cpu_domain_interface_t &Table) {
+  return Table.size >= sizeof(Table) && Table.set_local_memory;
 }
 
 inline int getCPUDomainDeviceNum() {

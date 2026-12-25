@@ -266,9 +266,11 @@ void __kmp_cpu_domain_atfork_child(void) {
   __kmp_cpu_domain_list = nullptr;
   domain_users.store(0);
   __kmp_cpu_domain_initial_mask = nullptr;
+  __kmp_local_mem_atfork_child();
 }
 
 void __kmp_cpu_domain_cleanup(void) {
+  __kmp_local_mem_cleanup();
   kmp_cpu_domain *d = __kmp_cpu_domain_list;
   __kmp_cpu_domain_list = nullptr;
   __kmp_cpu_domains_active = FALSE;
@@ -568,6 +570,13 @@ static int __kmp_cpu_domain_cpu_allowed(int cpu) {
   return __kmp_cpu_domain_cpu_in_job(cpu);
 }
 
+static int __kmp_cpu_domain_set_local_memory(
+    int device_num, const kmp_cpu_local_region_t *regions, int num_regions) {
+  if (!TCR_4(__kmp_init_middle) || !KMP_AFFINITY_CAPABLE())
+    return KMP_CPU_DOMAIN_UNSUPPORTED;
+  return __kmp_local_mem_set(device_num, regions, num_regions);
+}
+
 #else // KMP_CPU_DOMAINS_SUPPORTED
 
 static int __kmp_cpu_domain_prepare(void) { return KMP_CPU_DOMAIN_UNSUPPORTED; }
@@ -584,6 +593,11 @@ static int __kmp_cpu_domain_run(void (*)(void *), void *) {
 static int __kmp_cpu_domain_thread_device_num(void) { return -1; }
 
 static int __kmp_cpu_domain_cpu_allowed(int) { return 0; }
+
+static int
+__kmp_cpu_domain_set_local_memory(int, const kmp_cpu_local_region_t *, int) {
+  return KMP_CPU_DOMAIN_UNSUPPORTED;
+}
 
 #endif // KMP_CPU_DOMAINS_SUPPORTED
 
@@ -620,7 +634,8 @@ static const kmp_cpu_domain_interface_t domain_interface = {
     __kmp_cpu_domain_thread_device_num,
     __kmp_cpu_domain_wait_time_us,
     __kmp_cpu_domain_stack_size,
-    __kmp_cpu_domain_cpu_allowed};
+    __kmp_cpu_domain_cpu_allowed,
+    __kmp_cpu_domain_set_local_memory};
 
 const kmp_cpu_domain_interface_t *
 __kmpc_get_cpu_domain_interface(uint32_t version) {

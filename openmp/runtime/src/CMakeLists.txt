@@ -91,6 +91,7 @@ else()
     kmp_debug.cpp
     kmp_device_env.cpp
     kmp_cpu_domain.cpp
+    kmp_local_mem.cpp
     kmp_itt.cpp
     kmp_invoke_microtask.cpp
     kmp_environment.cpp

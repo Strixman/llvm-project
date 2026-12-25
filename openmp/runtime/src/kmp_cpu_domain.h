@@ -23,6 +23,20 @@ enum kmp_cpu_domain_result {
   KMP_CPU_DOMAIN_NO_MEMORY = 5 // allocation failed
 };
 #define KMP_CPU_DOMAIN_INTERFACE_VERSION 1
+// Core-local memory of a domain; see kmp_local_mem.cpp.
+typedef struct kmp_cpu_local_region {
+  size_t size;
+  const int *cpus; // CPUs that reach the memory fast
+  int num_cpus;
+  int home_cpu; // the CPU whose threads get private memory from it
+  // Non-zero if a team may share the memory. Programs may use atomic
+  // operations on team memory, so they should work in it.
+  int shareable;
+  // Called on a domain thread. A failed acquisition can be retried. Returns
+  // the mapped memory, or nullptr if it cannot be used.
+  void *(*acquire)(void *ctx);
+  void *ctx;
+} kmp_cpu_local_region_t;
 typedef struct kmp_cpu_domain_interface {
   uint32_t version; // KMP_CPU_DOMAIN_INTERFACE_VERSION
   uint32_t size; // sizeof(kmp_cpu_domain_interface_t)
@@ -53,6 +67,10 @@ typedef struct kmp_cpu_domain_interface {
   // libomp narrows or widens any mask, so a caller bound to one place still
   // gets the whole set.
   int (*cpu_allowed)(int cpu);
+  // Set the core-local memory of a device's domain; num_regions 0 removes it.
+  // The arrays are copied. Remove the regions before the memory goes away.
+  int (*set_local_memory)(int device_num, const kmp_cpu_local_region_t *regions,
+                          int num_regions);
 } kmp_cpu_domain_interface_t;
 
 #endif // KMP_CPU_DOMAIN_H

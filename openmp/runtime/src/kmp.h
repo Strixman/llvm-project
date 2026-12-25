@@ -1138,6 +1138,8 @@ typedef struct kmp_allocator_t {
 #if KMP_HWLOC_ENABLED
   omp_alloctrait_value_t membind;
 #endif // KMP_HWLOC_ENABLED
+  omp_alloctrait_value_t access; // at the end: offload runtimes read the rest
+  bool requires_nonlocal_memory;
 } kmp_allocator_t;
 
 extern omp_allocator_handle_t __kmpc_init_allocator(int gtid,
@@ -3964,6 +3966,16 @@ extern int __kmp_cpu_domain_partition(kmp_info_t *th, int *nums,
                                       kmp_int64 *nums64);
 extern void __kmp_cpu_domain_atfork_child(void);
 extern void __kmp_cpu_domain_cleanup(void);
+struct kmp_cpu_local_region;
+extern int __kmp_local_mem_set(int device_num,
+                               const struct kmp_cpu_local_region *regions,
+                               int num_regions);
+extern void __kmp_local_mem_atfork_child(void);
+extern void __kmp_local_mem_cleanup(void);
+extern void *__kmp_local_mem_alloc(kmp_info_t *th, size_t align, size_t size,
+                                   kmp_allocator_t *al, bool shared);
+extern bool __kmp_local_mem_present(kmp_info_t *th);
+extern size_t __kmp_local_mem_lookup(int gtid, void *ptr, bool release);
 #endif
 static inline void __kmp_reset_root_init_mask(int gtid) {
   if (!KMP_AFFINITY_CAPABLE())

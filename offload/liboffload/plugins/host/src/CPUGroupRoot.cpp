@@ -597,6 +597,17 @@ std::string GroupRoot::enqueue(Stream &Q, unique_function<void()> Execute,
   return {};
 }
 
+bool GroupRoot::ifIdle(const std::function<void()> &Fn) {
+  if (inForkChild() || !SyncFailure.empty())
+    return false;
+  pthread_mutex_lock(&Lock);
+  bool Idle = complete(Issued) && S != State::Starting;
+  if (Idle)
+    Fn();
+  pthread_mutex_unlock(&Lock);
+  return Idle;
+}
+
 bool GroupRoot::stop() {
   if (inForkChild())
     return false;

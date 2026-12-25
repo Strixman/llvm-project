@@ -671,6 +671,36 @@ TEST(RootQueue, RootSpinsForTheWaitTime) {
   }
 }
 
+TEST(RootQueue, IfIdle) {
+  Fake F;
+  GroupRoot R(F.Group, "uid", F.ops());
+  int Ran = 0;
+  auto Count = [&] { ++Ran; };
+  EXPECT_TRUE(R.ifIdle(Count)); // no root yet
+  uint64_t Image = R.registerImage();
+  static Latch *Inside, *Leave;
+  Latch A, B;
+  Inside = &A;
+  Leave = &B;
+  std::thread Caller([&] {
+    EXPECT_EQ(R.launch(
+                  [](void **) {
+                    Inside->open();
+                    Leave->wait();
+                  },
+                  nullptr, Image),
+              "");
+  });
+  ASSERT_TRUE(A.wait());
+  EXPECT_FALSE(R.ifIdle(Count)); // a region runs
+  B.open();
+  Caller.join();
+  EXPECT_TRUE(R.ifIdle(Count));
+  EXPECT_TRUE(R.stop());
+  EXPECT_TRUE(R.ifIdle(Count));
+  EXPECT_EQ(Ran, 3);
+}
+
 TEST(RootQueue, OnGroupThread) {
   Fake F;
   TestRoot R(F.Group, "uid", F.ops());

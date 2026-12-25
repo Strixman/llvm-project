@@ -1652,6 +1652,8 @@ omp_allocator_handle_t __kmpc_init_allocator(int gtid, omp_memspace_handle_t ms,
   // Assign default values if applicable
   al->alignment = 1;
   al->pinned = false;
+  al->access = omp_atv_all;
+  al->requires_nonlocal_memory = false;
   al->partition = omp_atv_environment;
   al->pin_device = -1;
   al->preferred_device = -1;
@@ -1661,10 +1663,12 @@ omp_allocator_handle_t __kmpc_init_allocator(int gtid, omp_memspace_handle_t ms,
   for (i = 0; i < ntraits; ++i) {
     switch (traits[i].key) {
     case omp_atk_sync_hint:
+      break;
     case omp_atk_access:
+      al->access = (omp_alloctrait_value_t)traits[i].value;
       break;
     case omp_atk_pinned:
-      al->pinned = true;
+      al->pinned = traits[i].value == omp_atv_true;
       break;
     case omp_atk_alignment:
       __kmp_type_convert(traits[i].value, &(al->alignment));
@@ -1683,6 +1687,9 @@ omp_allocator_handle_t __kmpc_init_allocator(int gtid, omp_memspace_handle_t ms,
       al->fb_data = RCAST(kmp_allocator_t *, traits[i].value);
       break;
     case omp_atk_partition:
+      if (traits[i].value == omp_atv_interleaved ||
+          traits[i].value == omp_atv_blocked)
+        al->requires_nonlocal_memory = true;
 #if KMP_HWLOC_ENABLED
       al->membind = (omp_alloctrait_value_t)traits[i].value;
       KMP_DEBUG_ASSERT(al->membind == omp_atv_environment ||
@@ -1702,6 +1709,8 @@ omp_allocator_handle_t __kmpc_init_allocator(int gtid, omp_memspace_handle_t ms,
       al->target_access = (omp_alloctrait_value_t)traits[i].value;
       break;
     case omp_atk_atomic_scope:
+      // Private scratch memory may not support even local atomic operations.
+      al->requires_nonlocal_memory = true;
       al->atomic_scope = (omp_alloctrait_value_t)traits[i].value;
       break;
     case omp_atk_part_size:
@@ -1934,6 +1943,12 @@ void *__kmp_alloc(int gtid, size_t algn, size_t size,
     align = al->alignment; // alignment required by allocator trait
   if (align < algn)
     align = algn; // max of allocator trait, parameter and sizeof(void*)
+  // Check before rounding or falling back from an oversized local request.
+  if (align > SIZE_MAX - sz_desc || size > SIZE_MAX - sz_desc - align) {
+    if (allocator > kmp_max_mem_alloc && al->fb == omp_atv_abort_fb)
+      KMP_ASSERT(0);
+    return nullptr;
+  }
   desc.size_orig = size;
   desc.size_a = size + sz_desc + align;
   bool is_pinned = false;
@@ -1948,6 +1963,34 @@ void *__kmp_alloc(int gtid, size_t algn, size_t size,
     // Memspace has been allocated for targets.
     return __kmp_tgt_allocator.omp_alloc(size, allocator);
   }
+
+#if KMP_CPU_DOMAINS_SUPPORTED
+  // Memory for one thread, and low-latency memory for a team, can come from the
+  // core-local memory of the calling thread's CPU domain.
+  bool custom = allocator > kmp_max_mem_alloc;
+  bool low_lat = custom && al->memspace == omp_low_lat_mem_space;
+  bool team = low_lat && al->access == omp_atv_pteam;
+  if (team || allocator == omp_thread_mem_alloc ||
+      (low_lat && al->access == omp_atv_thread)) {
+    kmp_info_t *th = __kmp_threads[gtid];
+    if (!custom || (!al->requires_nonlocal_memory && !al->pinned &&
+                    al->target_access == omp_atv_single))
+      ptr = __kmp_local_mem_alloc(th, align, size, al, /*shared=*/team);
+    if (ptr)
+      return ptr;
+    if (__kmp_local_mem_present(th)) {
+      // The domain has such memory, but not for this request.
+      if (!custom || al->fb == omp_atv_default_mem_fb)
+        return __kmp_alloc(gtid, align, size, omp_default_mem_alloc);
+      if (al->fb == omp_atv_abort_fb)
+        KMP_ASSERT(0); // abort fallback requested
+      if (al->fb == omp_atv_allocator_fb)
+        return __kmp_alloc(gtid, align, size,
+                           (omp_allocator_handle_t)al->fb_data);
+      return NULL;
+    }
+  }
+#endif
 
   if (KMP_IS_TARGET_MEM_ALLOC(allocator)) {
     // Use size input directly as the memory may not be accessible on host.
@@ -2242,7 +2285,7 @@ void *__kmp_calloc(int gtid, size_t algn, size_t nmemb, size_t size,
     return ptr;
 
   if ((SIZE_MAX - sizeof(kmp_mem_desc_t)) / size < nmemb) {
-    if (al->fb == omp_atv_abort_fb) {
+    if (allocator > kmp_max_mem_alloc && al->fb == omp_atv_abort_fb) {
       KMP_ASSERT(0);
     }
     return ptr;
@@ -2271,19 +2314,26 @@ void *__kmp_realloc(int gtid, void *ptr, size_t size,
   nptr = __kmp_alloc(gtid, 0, size, allocator);
 
   if (nptr != NULL && ptr != NULL) {
-    kmp_mem_desc_t desc;
-    kmp_uintptr_t addr_align; // address to return to caller
-    kmp_uintptr_t addr_descr; // address of memory block descriptor
+    size_t size_orig = 0;
+#if KMP_CPU_DOMAINS_SUPPORTED
+    size_orig = __kmp_local_mem_lookup(gtid, ptr, /*release=*/false);
+#endif
+    if (size_orig == 0) {
+      kmp_mem_desc_t desc;
+      kmp_uintptr_t addr_align; // address to return to caller
+      kmp_uintptr_t addr_descr; // address of memory block descriptor
 
-    addr_align = (kmp_uintptr_t)ptr;
-    addr_descr = addr_align - sizeof(kmp_mem_desc_t);
-    desc = *((kmp_mem_desc_t *)addr_descr); // read descriptor
+      addr_align = (kmp_uintptr_t)ptr;
+      addr_descr = addr_align - sizeof(kmp_mem_desc_t);
+      desc = *((kmp_mem_desc_t *)addr_descr); // read descriptor
 
-    KMP_DEBUG_ASSERT(desc.ptr_align == ptr);
-    KMP_DEBUG_ASSERT(desc.size_orig > 0);
-    KMP_DEBUG_ASSERT(desc.size_orig < desc.size_a);
+      KMP_DEBUG_ASSERT(desc.ptr_align == ptr);
+      KMP_DEBUG_ASSERT(desc.size_orig > 0);
+      KMP_DEBUG_ASSERT(desc.size_orig < desc.size_a);
+      size_orig = desc.size_orig;
+    }
     KMP_MEMCPY((char *)nptr, (char *)ptr,
-               (size_t)((size < desc.size_orig) ? size : desc.size_orig));
+               (size_t)((size < size_orig) ? size : size_orig));
   }
 
   if (nptr != NULL) {
@@ -2296,6 +2346,11 @@ void *__kmp_realloc(int gtid, void *ptr, size_t size,
 void ___kmpc_free(int gtid, void *ptr, omp_allocator_handle_t allocator) {
   if (ptr == NULL)
     return;
+
+#if KMP_CPU_DOMAINS_SUPPORTED
+  if (__kmp_local_mem_lookup(gtid, ptr, /*release=*/true))
+    return;
+#endif
 
   kmp_allocator_t *al;
   omp_allocator_handle_t oal;
@@ -2329,9 +2384,19 @@ void ___kmpc_free(int gtid, void *ptr, omp_allocator_handle_t allocator) {
   desc = *((kmp_mem_desc_t *)addr_descr); // read descriptor
 
   KMP_DEBUG_ASSERT(desc.ptr_align == ptr);
+#ifdef KMP_DEBUG
   if (allocator) {
-    KMP_DEBUG_ASSERT(desc.allocator == al || desc.allocator == al->fb_data);
+    // The descriptor records the allocator that provided the memory. Follow
+    // custom fallbacks only. Predefined handles are small integers, and
+    // omp_thread_mem_alloc implicitly falls back to default memory.
+    while (al != desc.allocator && al > kmp_max_mem_alloc &&
+           (al->fb == omp_atv_allocator_fb || al->fb == omp_atv_default_mem_fb))
+      al = al->fb_data;
+    KMP_DEBUG_ASSERT(al == desc.allocator ||
+                     (al == omp_thread_mem_alloc &&
+                      desc.allocator == omp_default_mem_alloc));
   }
+#endif
   al = desc.allocator;
   oal = (omp_allocator_handle_t)al; // cast to void* for comparisons
   KMP_DEBUG_ASSERT(al);

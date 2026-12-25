@@ -1160,6 +1160,31 @@ Group devices report host storage accessible through
 Queued copies execute on the group CPUs. First touch can help locality,
 subject to the operating system's policy and allocator reuse.
 
+**Core-local memory.** A platform can offer fast memory next to some CPUs of a
+group; the generic platform offers none. Threads of the group get it through
+allocators:
+
+| Allocator | Memory |
+| --- | --- |
+| `omp_thread_mem_alloc`, or `omp_low_lat_mem_space` with `access:thread` | Private to the thread, next to the CPU it is bound to. A thread bound to several CPUs gets none. |
+| `omp_low_lat_mem_space` with `access:pteam` | Shared by the team, if the platform allows sharing and every CPU of the group is next to the memory. |
+
+K3 exposes only private blocks because its TCM cannot support atomics.
+Team requests use their fallback, including on a single pair. The optional
+`set_local_memory` entry extends the version 1 table after `cpu_allowed`.
+
+On a group with such memory, an unsatisfied request takes the allocator's
+`fallback`. This includes explicit atomic scope, pinning, blocked or interleaved
+partitioning, and access by multiple targets. If another process holds a block,
+later requests can retry acquisition after a short delay. A failed request
+does not disable the block for the life of the process.
+
+Atomic operations may fail in a thread's private core-local memory. The host may
+be unable to access core-local memory, so do not map it or pass it to the host.
+The memory is acquired at the first allocation and released when the program
+ends; it stays acquired if the program calls `exit()` while a target region runs,
+or crashes.
+
 **Copies inside a region.** The threads of a group can call `omp_target_memcpy`,
 `omp_target_memset` and their `_async` forms. This is an extension: OpenMP leaves
 the effect of these routines in a target region unspecified. The devices can be

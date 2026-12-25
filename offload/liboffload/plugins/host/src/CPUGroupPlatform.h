@@ -18,6 +18,8 @@
 
 #include "llvm/Support/Error.h"
 
+#include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,6 +35,26 @@ std::optional<unsigned> platformVectorBits(const CPUGroup &Group);
 /// group and for the CPUs that load images.
 std::vector<std::string> platformExtensions(const std::vector<int> &CPUs);
 const char *platformName();
+
+/// Fast memory next to some CPUs of a group. Atomic operations and accesses by
+/// other CPUs need not work in it.
+struct LocalMemoryRegion {
+  size_t Size;
+  /// CPUs that reach it fast, and the one it is meant for.
+  std::vector<int> CPUs;
+  int HomeCPU;
+  /// Whether a team may share it, if every CPU of the group reaches it fast.
+  /// OpenMP lets programs use atomic operations on team memory, so a platform
+  /// should allow this only if they work.
+  bool Shareable;
+  /// Called on a group thread. Failed acquisitions may be retried. Returns
+  /// memory, zeroed and aligned to 128 bytes, or null if it cannot be used.
+  std::function<void *()> Acquire;
+  /// Called after retirement or to roll back an acquisition, if Acquire
+  /// returned memory. Not called if the process exits while a region runs.
+  std::function<void()> Release;
+};
+std::vector<LocalMemoryRegion> platformLocalMemory(const CPUGroup &Group);
 } // namespace llvm::offload::plugin::cpugroups
 
 #endif // OFFLOAD_PLUGINS_HOST_CPUGROUPPLATFORM_H

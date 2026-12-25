@@ -142,6 +142,10 @@ public:
   /// thread of any group it neither waits nor joins, and returns false.
   bool stop();
 
+  /// Run Fn while no region is running or accepted, with new ones held back
+  /// until it returns. False, without running it, if the group is busy.
+  bool ifIdle(const std::function<void()> &Fn);
+
   /// For the fork child handler: from now on every launch is refused before
   /// any lock is touched.
   static void enterForkChild();

@@ -3,9 +3,11 @@ set(host_src ${CMAKE_CURRENT_SOURCE_DIR}/../../liboffload/plugins/host/src)
 add_unittest(OffloadUnitTests HostCPUGroups.unittests
   CPUGroupsTest.cpp
   CPUGroupISATest.cpp
+  LocalMemoryTest.cpp
   RootQueueTest.cpp
   ${host_src}/CPUGroups.cpp
   ${host_src}/CPUGroupISA.cpp
+  ${host_src}/CPUGroupLocalMemory.cpp
   ${host_src}/CPUGroupRoot.cpp)
 target_include_directories(HostCPUGroups.unittests PRIVATE ${host_src} ${LIBOMPTARGET_INCLUDE_DIR})
 if(LLVM_LINK_LLVM_DYLIB)

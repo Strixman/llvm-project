@@ -22,6 +22,9 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if defined(__linux__) && defined(OMPTARGET_DEBUG)
+#include <sys/mman.h>
+#endif
 
 #include "Shared/CPUDomain.h"
 #include "Shared/Debug.h"
@@ -29,6 +32,7 @@
 
 #if defined(OMPTARGET_HOST_CPU_GROUPS)
 #include "CPUGroupISA.h"
+#include "CPUGroupLocalMemory.h"
 #include "CPUGroupPlatform.h"
 #include "CPUGroupRoot.h"
 #include <pthread.h>
@@ -69,6 +73,47 @@ using llvm::offload::plugin::cpugroups::GroupRoot;
 namespace llvm {
 namespace offload {
 namespace plugin {
+
+#ifdef OMPTARGET_HOST_CPU_GROUPS
+/// The core-local memory of a group's CPUs. In builds with debug support, for
+/// tests, LIBOMPTARGET_HOST_CPU_GROUP_TEST_MEMORY=<bytes>[:busy] puts ordinary
+/// memory in its place: a region per CPU, shared with the CPU's neighbour in
+/// the group. With busy it cannot be acquired.
+static std::vector<cpugroups::LocalMemoryRegion>
+localMemoryRegions(const CPUGroup &Group) {
+#if defined(__linux__) && defined(OMPTARGET_DEBUG)
+  StringRef Env = getenv("LIBOMPTARGET_HOST_CPU_GROUP_TEST_MEMORY")
+                      ? getenv("LIBOMPTARGET_HOST_CPU_GROUP_TEST_MEMORY")
+                      : "";
+  bool Busy = Env.consume_back(":busy");
+  size_t Size = 0;
+  if (!Env.empty() && !Env.getAsInteger(10, Size) && Size) {
+    std::vector<cpugroups::LocalMemoryRegion> Regions;
+    for (size_t I = 0; I < Group.CPUs.size(); ++I) {
+      cpugroups::LocalMemoryRegion R;
+      R.Size = Size;
+      R.HomeCPU = Group.CPUs[I];
+      R.Shareable = true;
+      R.CPUs.push_back(Group.CPUs[I]);
+      if ((I ^ 1) < Group.CPUs.size())
+        R.CPUs.push_back(Group.CPUs[I ^ 1]);
+      auto Mem = std::make_shared<void *>(nullptr);
+      R.Acquire = [=]() -> void * {
+        void *P = Busy ? MAP_FAILED
+                       : mmap(nullptr, Size, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return *Mem = P == MAP_FAILED ? nullptr : P;
+      };
+      R.Release = [=] { munmap(*Mem, Size); };
+      Regions.push_back(std::move(R));
+    }
+    return Regions;
+  }
+#endif
+  return cpugroups::platformLocalMemory(Group);
+}
+
+#endif
 
 /// Forward declarations for all specialized data structures.
 struct GenELF64KernelTy;
@@ -203,7 +248,15 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
 #ifdef OMPTARGET_HOST_CPU_GROUPS
     if (Group) {
       setDeviceUidFromVendorUid("cpugroup-" + Group->Name);
+      const kmp_cpu_domain_interface_t &T = *getCPUDomainInterface();
+      LocalMem = std::make_unique<cpugroups::LocalMemory>(
+          localMemoryRegions(*Group),
+          hasCPULocalMemory(T) ? T.set_local_memory : nullptr);
       Root = std::make_unique<GroupRoot>(*Group, getDeviceUid(), rootOps());
+      // The root, not this device: both can outlive it (see deinitImpl).
+      LocalMem->setIfIdle([R = Root.get()](const std::function<void()> &Fn) {
+        return R->ifIdle(Fn);
+      });
     }
 #endif
     return Plugin::success();
@@ -258,8 +311,13 @@ struct GenELF64DeviceTy : public GenericDeviceTy {
   /// of a group the root is left running, never joined.
   Error deinitImpl() override {
 #ifdef OMPTARGET_HOST_CPU_GROUPS
-    if (Root && !Root->stop())
+    if (Root && !Root->stop()) {
       (void)Root.release();
+      (void)LocalMem.release();
+    }
+    if (LocalMem)
+      LocalMem->retire();
+    LocalMem.reset();
     Root.reset();
 #endif
     return Plugin::success();
@@ -723,6 +781,7 @@ private:
 #ifdef OMPTARGET_HOST_CPU_GROUPS
   cpugroups::RootOps rootOps() const;
   std::unique_ptr<GroupRoot> Root;
+  std::unique_ptr<cpugroups::LocalMemory> LocalMem;
 #endif
 
   /// The CPU group this device runs on, or null for a stock host device.
@@ -1136,7 +1195,7 @@ cpugroups::RootOps GenELF64DeviceTy::rootOps() const {
 #if defined(__riscv) && defined(OMPTARGET_HOST_CPU_GROUPS)
   // A platform that knows the group's vector length is checked against the
   // root, once it runs on the group's CPUs, before any region.
-  Ops.CheckRootThread = [&G]() -> std::string {
+  auto CheckVLen = [&G]() -> std::string {
     std::optional<unsigned> Expected = cpugroups::platformVectorBits(G);
     if (!Expected)
       return "";
@@ -1148,7 +1207,16 @@ cpugroups::RootOps GenELF64DeviceTy::rootOps() const {
     return "CPU group '" + G.Name + "': measured VLEN " + std::to_string(Bits) +
            ", expected " + std::to_string(*Expected);
   };
+#else
+  auto CheckVLen = [] { return std::string(); };
 #endif
+  Ops.CheckRootThread = [&T, &G, Mem = LocalMem.get(), CheckVLen] {
+    std::string Msg = CheckVLen();
+    if (Msg.empty() && !Mem->publish(T.thread_device_num()))
+      ODBG(OLDT_Init) << "CPU group '" << G.Name
+                      << "': libomp does not take its core-local memory";
+    return Msg;
+  };
   return Ops;
 }
 
