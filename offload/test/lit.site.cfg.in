@@ -1,5 +1,6 @@
 @AUTO_GEN_COMMENT@
 
+config.host_cpu_groups = "@OMPTARGET_HOST_CPU_GROUPS@" in ("1", "ON", "TRUE")
 config.bin_llvm_tools_dir = "@LLVM_TOOLS_BINARY_DIR@"
 config.test_c_compiler = "@OPENMP_TEST_C_COMPILER@"
 config.test_cxx_compiler = "@OPENMP_TEST_CXX_COMPILER@"
