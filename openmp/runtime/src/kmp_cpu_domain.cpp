@@ -547,7 +547,9 @@ static int __kmp_cpu_domain_wait_time_us(void) {
   int bt = __kmp_dflt_blocktime;
   if (bt == KMP_MAX_BLOCKTIME)
     return -1;
-#ifdef KMP_ADJUST_BLOCKTIME
+#if defined(KMP_ADJUST_BLOCKTIME) && KMP_USE_MONITOR
+  // As in __kmp_wait_template: without the monitor thread, OpenMP waits keep
+  // spinning, and yield, when there are more threads than CPUs.
   if (__kmp_zero_bt && !__kmp_env_blocktime)
     return 0;
 #endif

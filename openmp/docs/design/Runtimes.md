@@ -1111,11 +1111,11 @@ available and synchronize otherwise. Task dependencies still determine when
 work can be submitted. Polling may switch to a blocking wait. The root and
 blocking waiters use `OMP_WAIT_POLICY` and `KMP_BLOCKTIME`. The default block
 time is 0 on x86 processors with different core types, so each launch there
-wakes sleeping threads. It also becomes 0 on any machine once the host and the
-groups together have more threads than CPUs. Parallel regions in a group then
-cost several times more to start. To avoid that, leave the launching thread's
-CPU out of the groups and limit the host's own team, for example with
-`OMP_NUM_THREADS`, or set `KMP_BLOCKTIME`, for example to `200ms`.
+wakes sleeping threads; set `KMP_BLOCKTIME`, for example to `200ms`, to avoid
+that. Once the host and the groups together have more threads than CPUs, waiting
+threads offer their CPU to others all the time, and parallel regions in a group
+take longer to start. To avoid that, leave the launching thread's CPU out of the
+groups and limit the host's own team, for example with `OMP_NUM_THREADS`.
 
 By default the threads of a team may run on any CPU of the group, and two of them
 can share one while another is idle. Set `OMP_PROC_BIND=true` to give each thread

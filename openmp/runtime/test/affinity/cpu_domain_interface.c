@@ -60,6 +60,12 @@ int main(int argc, char **argv) {
   CHECK(sched_getaffinity(0, sizeof(start), &start) == 0, "no affinity");
   CHECK(DOMAIN_API->cpu_allowed(0) == 0, "start-up set before prepare");
   CHECK(cpu_domain_prepare() == 0, "prepare failed");
+  // More threads than CPUs do not change how long OpenMP waits spin.
+#pragma omp parallel num_threads(omp_get_num_procs() + 1)
+  {
+  }
+  CHECK(DOMAIN_API->wait_time_us() == want_wait, "the wait turned passive");
+
   // Narrow this thread to one CPU: the answer must not change.
   cpu_set_t one;
   CPU_ZERO(&one);
