@@ -6438,6 +6438,7 @@ void __kmp_internal_end_library(int gtid_req) {
     __kmp_hidden_helper_main_thread_release();
     // Wait until the hidden helper team has been destroyed
     __kmp_hidden_helper_threads_deinitz_wait();
+    __kmp_hidden_helper_threads_join();
   }
 
   KMP_MB(); /* Flush all pending memory write invalidates.  */
@@ -6553,15 +6554,8 @@ void __kmp_internal_end_thread(int gtid_req) {
     return;
   }
 
-  // If hidden helper team has been initialized, we need to deinit it
-  if (TCR_4(__kmp_init_hidden_helper) &&
-      !TCR_4(__kmp_hidden_helper_team_done)) {
-    TCW_SYNC_4(__kmp_hidden_helper_team_done, TRUE);
-    // First release the main thread to let it continue its work
-    __kmp_hidden_helper_main_thread_release();
-    // Wait until the hidden helper team has been destroyed
-    __kmp_hidden_helper_threads_deinitz_wait();
-  }
+  // The hidden helper team is stopped below, only together with the end of
+  // the runtime: other root threads may still need it.
 
   KMP_MB(); /* Flush all pending memory write invalidates.  */
 
@@ -6595,7 +6589,13 @@ void __kmp_internal_end_thread(int gtid_req) {
       } else {
         KA_TRACE(10, ("__kmp_internal_end_thread: unregistering sibling T#%d\n",
                       gtid));
+        // The hidden helper root exits only while another thread stops its
+        // team and waits for it, holding __kmp_initz_lock: it must not try
+        // to end the runtime below.
+        bool helper_root = KMP_HIDDEN_HELPER_THREAD(gtid);
         __kmp_unregister_root_current_thread(gtid);
+        if (helper_root)
+          return;
       }
     } else {
       /* just a worker thread, let's leave */
@@ -6645,7 +6645,7 @@ void __kmp_internal_end_thread(int gtid_req) {
   __kmp_acquire_bootstrap_lock(&__kmp_forkjoin_lock);
 
   for (i = 0; i < __kmp_threads_capacity; ++i) {
-    if (KMP_UBER_GTID(i)) {
+    if (KMP_UBER_GTID(i) && !KMP_HIDDEN_HELPER_THREAD(i)) {
       KA_TRACE(
           10,
           ("__kmp_internal_end_thread: remaining sibling task: gtid==%d\n", i));
@@ -6653,6 +6653,23 @@ void __kmp_internal_end_thread(int gtid_req) {
       __kmp_release_bootstrap_lock(&__kmp_initz_lock);
       return;
     }
+  }
+
+  // Only the hidden helper root may remain. Stop its team while still holding
+  // __kmp_initz_lock: a new root registers under that lock, so none can start
+  // using the team, or the runtime, before the runtime has ended. The helper
+  // root unregisters under __kmp_forkjoin_lock and never takes
+  // __kmp_initz_lock on its way out.
+  if (TCR_4(__kmp_init_hidden_helper) &&
+      !TCR_4(__kmp_hidden_helper_team_done)) {
+    TCW_SYNC_4(__kmp_hidden_helper_team_done, TRUE);
+    __kmp_release_bootstrap_lock(&__kmp_forkjoin_lock);
+    // First release the main thread to let it continue its work
+    __kmp_hidden_helper_main_thread_release();
+    // Wait until the hidden helper team has been destroyed
+    __kmp_hidden_helper_threads_deinitz_wait();
+    __kmp_hidden_helper_threads_join();
+    __kmp_acquire_bootstrap_lock(&__kmp_forkjoin_lock);
   }
 
   /* now we can safely conduct the actual termination */
@@ -7592,6 +7609,8 @@ void __kmp_hidden_helper_initialize() {
 
   // Set the count of hidden helper tasks to be executed to zero
   KMP_ATOMIC_ST_REL(&__kmp_unexecuted_hidden_helper_tasks, 0);
+  // A previous team may have been stopped by a hard pause.
+  TCW_SYNC_4(__kmp_hidden_helper_team_done, FALSE);
 
   // Set the global variable indicating that we're initializing hidden helper
   // team/threads
