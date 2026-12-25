@@ -295,6 +295,8 @@ struct ol_context_impl_t {
       for (auto &AI : Bucket.second) {
         if (auto Err = Device->Device->synchronize(AI, /*Release=*/true))
           Result = llvm::joinErrors(std::move(Result), std::move(Err));
+        Device->Device->KernelLaunchTraces.getExclusiveAccessor()
+            ->clearAsyncInfo(AI);
         delete AI;
         AI = nullptr;
       }
@@ -1022,7 +1024,8 @@ Error olCreateQueue_impl(ol_context_handle_t Context, ol_device_handle_t Device,
     // memory allocations or do other cleanup.
     if (auto Err =
             Device->Device->synchronize(OutstandingQueue, /*Release=*/false)) {
-      // This only fails after a fatal device error on the destroyed queue.
+      // Keep ownership in the context until it can release the failed queue.
+      Context->addOutstandingQueue(Device, OutstandingQueue);
       return createOffloadError(ErrorCode::UNKNOWN, std::move(Err),
                                 "failed to reuse a destroyed queue");
     }
@@ -1194,19 +1197,19 @@ Error olGetEventInfoImplDetail(ol_event_handle_t Event,
                                ol_event_info_t PropName, size_t PropSize,
                                void *PropValue, size_t *PropSizeRet) {
   InfoWriter Info(PropSize, PropValue, PropSizeRet);
-  auto Queue = Event->Queue;
 
   switch (PropName) {
   case OL_EVENT_INFO_QUEUE:
-    return Info.write<ol_queue_handle_t>(Queue);
+    return Info.write<ol_queue_handle_t>(Event->Queue);
   case OL_EVENT_INFO_IS_COMPLETE: {
     // Some backends do not materialize backend event state. Treat such events
     // as trivially complete.
     if (!Event->EventInfo)
       return Info.write<bool>(true);
 
-    auto Res = Queue->Device->Device->isEventComplete(Event->EventInfo,
-                                                      Queue->AsyncInfo);
+    // Events may outlive their queue. Query the recorded event on its device.
+    auto Res =
+        Event->Device->Device->isEventComplete(Event->EventInfo, nullptr);
     if (auto Err = Res.takeError())
       return Err;
     return Info.write<bool>(*Res);
