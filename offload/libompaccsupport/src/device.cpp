@@ -1627,11 +1627,12 @@ int32_t DeviceTy::synchronize(AsyncInfoTy &AsyncInfo) {
   return OFFLOAD_SUCCESS;
 }
 
-int32_t DeviceTy::queryAsync(AsyncInfoTy &AsyncInfo) {
+int32_t DeviceTy::queryAsync(const AsyncInfoTy &AsyncInfo, bool &Complete) {
+  Complete = true;
   ol_queue_handle_t Queue = AsyncInfo.getQueueIfCreated();
   if (!Queue)
     return OFFLOAD_SUCCESS;
-  if (auto Res = olQueryQueue(Queue, /*IsComplete=*/nullptr)) {
+  if (auto Res = olQueryQueue(Queue, &Complete)) {
     REPORT() << "Failure to query stream " << Queue << ": " << Res->Details;
     return OFFLOAD_FAIL;
   }

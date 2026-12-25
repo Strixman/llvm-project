@@ -24,8 +24,9 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <forward_list>
 #include <functional>
+#include <optional>
 #include <type_traits>
 
 #include "llvm/ADT/SmallVector.h"
@@ -124,7 +125,7 @@ public:
 private:
   /// Locations we used in (potentially) asynchronous calls which should live
   /// as long as this AsyncInfoTy object.
-  std::deque<void *> BufferLocations;
+  std::forward_list<void *> BufferLocations;
 
   /// Post-processing operations executed after a successful synchronization.
   /// \note the post-processing function should return OFFLOAD_SUCCESS or
@@ -242,34 +243,21 @@ class TaskAsyncInfoWrapperTy {
   // Invalid GTID as defined by libomp; keep in sync
   static constexpr int KMP_GTID_DNE = -2;
 
-  const int ExecThreadID = KMP_GTID_DNE;
-  AsyncInfoTy LocalAsyncInfo;
-  AsyncInfoTy *AsyncInfo = &LocalAsyncInfo;
+  std::optional<AsyncInfoTy> LocalAsyncInfo;
+  AsyncInfoTy *AsyncInfo;
   void **TaskAsyncInfoPtr = nullptr;
 
 public:
-  TaskAsyncInfoWrapperTy(DeviceTy &Device)
-      : ExecThreadID(__kmpc_global_thread_num(NULL)), LocalAsyncInfo(Device) {
-    // If we failed to acquired the current global thread id, we cannot
-    // re-enqueue the current task. Thus we should use the local blocking async
-    // info.
-    if (ExecThreadID == KMP_GTID_DNE)
+  TaskAsyncInfoWrapperTy(DeviceTy &Device) {
+    // Only a task with a task team can be re-enqueued. Create a blocking
+    // queue only for the fallback, never alongside the task's own queue.
+    int Gtid = __kmpc_global_thread_num(nullptr);
+    if (Gtid != KMP_GTID_DNE && __kmpc_omp_has_task_team(Gtid))
+      TaskAsyncInfoPtr = __kmpc_omp_get_target_async_handle_ptr(Gtid);
+    if (!TaskAsyncInfoPtr) {
+      AsyncInfo = &LocalAsyncInfo.emplace(Device);
       return;
-
-    // Only tasks with an assigned task team can be re-enqueue and thus can
-    // use the non-blocking synchronization scheme. Thus we should use the local
-    // blocking async info, if we don´t have one.
-    if (!__kmpc_omp_has_task_team(ExecThreadID))
-      return;
-
-    // Acquire a pointer to the AsyncInfo stored inside the current task being
-    // executed.
-    TaskAsyncInfoPtr = __kmpc_omp_get_target_async_handle_ptr(ExecThreadID);
-
-    // If we cannot acquire such pointer, fallback to using the local blocking
-    // async info.
-    if (!TaskAsyncInfoPtr)
-      return;
+    }
 
     // When creating a new task async info, the task handle must always be
     // invalid. We must never overwrite any task async handle and there should
@@ -287,10 +275,10 @@ public:
 
   ~TaskAsyncInfoWrapperTy() {
     // Local async info destruction is automatically handled by ~AsyncInfoTy.
-    if (AsyncInfo == &LocalAsyncInfo)
+    if (!TaskAsyncInfoPtr)
       return;
 
-    // If the are device operations still pending, return immediately without
+    // If there are device operations still pending, return immediately without
     // deallocating the handle.
     if (!AsyncInfo->isDone())
       return;

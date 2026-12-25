@@ -37,32 +37,21 @@ AsyncInfoTy::~AsyncInfoTy() {
 }
 
 int AsyncInfoTy::synchronize() {
-  int Result = OFFLOAD_SUCCESS;
-  if (!isQueueEmpty()) {
-    switch (SyncType) {
-    case SyncTy::BLOCKING:
-      // If we have a queue we need to synchronize it now.
-      Result = Device.synchronize(*this);
-      break;
-    case SyncTy::NON_BLOCKING:
-      Result = Device.queryAsync(*this);
-      break;
-    }
-  }
-
-  // Run any pending post-processing function registered on this async object.
-  if (Result == OFFLOAD_SUCCESS && isQueueEmpty()) {
-    ODBG(ODT_DataTransfer)
-        << "Synchronization complete, running post-processing";
-    Result = runPostProcessing();
-  }
-
-  return Result;
+  // A successful blocking wait already establishes completion. Only a
+  // non-blocking query needs to report whether work is still in flight.
+  bool Complete = true;
+  int Result = SyncType == SyncTy::BLOCKING
+                   ? Device.synchronize(*this)
+                   : Device.queryAsync(*this, Complete);
+  if (Result != OFFLOAD_SUCCESS || !Complete)
+    return Result;
+  ODBG(ODT_DataTransfer) << "Synchronization complete, running post-processing";
+  return PostProcessingFunctions.empty() ? OFFLOAD_SUCCESS
+                                         : runPostProcessing();
 }
 
 void *&AsyncInfoTy::getVoidPtrLocation() {
-  BufferLocations.push_back(nullptr);
-  return BufferLocations.back();
+  return BufferLocations.emplace_front(nullptr);
 }
 
 bool AsyncInfoTy::isDone() const { return isQueueEmpty(); }
@@ -84,14 +73,6 @@ int32_t AsyncInfoTy::runPostProcessing() {
 }
 
 bool AsyncInfoTy::isQueueEmpty() const {
-  // Do not create a queue just to find out that it is empty.
-  ol_queue_handle_t Q = getQueueIfCreated();
-  if (!Q)
-    return true;
-  bool IsComplete;
-  if (auto Res = olQueryQueue(Q, &IsComplete)) {
-    REPORT() << "Failed to query queue " << Q << ": " << Res->Details;
-    return false;
-  }
-  return IsComplete;
+  bool Complete;
+  return Device.queryAsync(*this, Complete) == OFFLOAD_SUCCESS && Complete;
 }

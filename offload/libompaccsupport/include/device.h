@@ -295,7 +295,7 @@ struct DeviceTy {
   /// non-blocking manner and return OFFLOAD_SUCCESS/OFFLOAD_FAIL when
   /// succeeds/fails. Must be called multiple times until AsyncInfo is
   /// completed and AsyncInfo.isDone() returns true.
-  int32_t queryAsync(AsyncInfoTy &AsyncInfo);
+  int32_t queryAsync(const AsyncInfoTy &AsyncInfo, bool &Complete);
 
   /// Event related interfaces.
   /// {
