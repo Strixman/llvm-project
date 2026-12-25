@@ -1190,8 +1190,11 @@ static void __kmp_hidden_helper_forget_root();
 static void __kmp_atfork_child(void) {
   __kmp_release_bootstrap_lock(&__kmp_forkjoin_lock);
   __kmp_release_bootstrap_lock(&__kmp_initz_lock);
-  // The parent's hidden helper root does not exist in the child.
+  // The parent's hidden helper threads do not exist in the child. If it needs
+  // some it starts its own, and it must not wait for the parent's at exit.
   __kmp_hidden_helper_forget_root();
+  TCW_4(__kmp_init_hidden_helper_threads, FALSE);
+  TCW_4(__kmp_init_hidden_helper, FALSE);
   /* TODO make sure this is done right for nested/sibling */
   // ATT:  Memory leaks are here? TODO: Check it and fix.
   /* KMP_ASSERT( 0 ); */
