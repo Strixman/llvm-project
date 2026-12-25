@@ -760,6 +760,13 @@ void __kmp_exit_single(int gtid) {
     __kmp_pop_workshare(gtid, ct_psingle, NULL);
 }
 
+// True if threads for this root are the hidden helpers, which have their own
+// slots in __kmp_threads. Other roots can create workers while they start.
+static bool __kmp_starts_hidden_helper(const kmp_root_t *root) {
+  return TCR_4(__kmp_init_hidden_helper_threads) &&
+         root->r.r_uber_thread == __kmp_hidden_helper_main_thread;
+}
+
 /* determine if we can go parallel or must use a serialized parallel region and
  * how many threads we can use
  * set_nproc is the number of threads requested for the team
@@ -903,7 +910,7 @@ static int __kmp_reserve_threads(kmp_root_t *root, kmp_team_t *parent_team,
   // If it is not for initializing the hidden helper team, we need to take
   // __kmp_hidden_helper_threads_num out of the capacity because it is included
   // in __kmp_threads_capacity.
-  if (__kmp_enable_hidden_helper && !TCR_4(__kmp_init_hidden_helper_threads)) {
+  if (__kmp_enable_hidden_helper && !__kmp_starts_hidden_helper(root)) {
     capacity -= __kmp_hidden_helper_threads_num;
   }
   if (__kmp_nth + new_nthreads -
@@ -3820,7 +3827,11 @@ int __kmp_register_root(int initial_thread) {
   // If it is not for initializing the hidden helper team, we need to take
   // __kmp_hidden_helper_threads_num out of the capacity because it is included
   // in __kmp_threads_capacity.
-  if (__kmp_enable_hidden_helper && !TCR_4(__kmp_init_hidden_helper_threads)) {
+  // Other threads can become roots while that team starts. Only its own root
+  // registers as an initial thread then.
+  const bool hidden_helper =
+      initial_thread && TCR_4(__kmp_init_hidden_helper_threads);
+  if (__kmp_enable_hidden_helper && !hidden_helper) {
     capacity -= __kmp_hidden_helper_threads_num;
   }
 
@@ -3841,7 +3852,7 @@ int __kmp_register_root(int initial_thread) {
   // [1, __kmp_hidden_helper_threads_num]: slots for hidden helper threads.
   // [__kmp_hidden_helper_threads_num + 1, __kmp_threads_capacity): slots for
   // regular OpenMP threads.
-  if (TCR_4(__kmp_init_hidden_helper_threads)) {
+  if (hidden_helper) {
     // Find an available thread slot for hidden helper thread. Slots for hidden
     // helper threads start from 1 to __kmp_hidden_helper_threads_num.
     for (gtid = 1; TCR_PTR(__kmp_threads[gtid]) != NULL &&
@@ -4517,16 +4528,16 @@ kmp_info_t *__kmp_allocate_thread(kmp_root_t *root, kmp_team_t *team,
   KMP_MB();
 
   {
-    int new_start_gtid = TCR_4(__kmp_init_hidden_helper_threads)
-                             ? 1
-                             : __kmp_hidden_helper_threads_num + 1;
+    const bool hidden_helper = __kmp_starts_hidden_helper(root);
+    int new_start_gtid =
+        hidden_helper ? 1 : __kmp_hidden_helper_threads_num + 1;
 
     for (new_gtid = new_start_gtid; TCR_PTR(__kmp_threads[new_gtid]) != NULL;
          ++new_gtid) {
       KMP_DEBUG_ASSERT(new_gtid < __kmp_threads_capacity);
     }
 
-    if (TCR_4(__kmp_init_hidden_helper_threads)) {
+    if (hidden_helper) {
       KMP_DEBUG_ASSERT(new_gtid <= __kmp_hidden_helper_threads_num);
     }
   }
